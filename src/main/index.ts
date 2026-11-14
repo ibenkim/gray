@@ -633,8 +633,13 @@ function registerGlobalShortcuts() {
     if (pillWindow.isVisible()) void hidePill()
     else showPill()
   })
-  // ⌘L — Open Library
-  globalShortcut.register('CommandOrControl+L', () => openWorkspaceWindow())
+  // ⌘L (Open Library) is not global: it is handled per window, only while Gray has focus.
+}
+
+/** ⌘L (Ctrl+L off macOS), with no other modifier, on key down. */
+function isLibraryChord(input: Electron.Input): boolean {
+  const primary = process.platform === 'darwin' ? input.meta && !input.control : input.control && !input.meta
+  return input.type === 'keyDown' && input.key.toLowerCase() === 'l' && primary && !input.alt && !input.shift
 }
 
 /** Promote from the gate to the real app (pill + workspace available). */
@@ -844,6 +849,11 @@ app.whenReady().then(async () => {
 
   app.on('browser-window-created', (_, window) => {
     optimizer.watchWindowShortcuts(window)
+    window.webContents.on('before-input-event', (event, input) => {
+      if (!shortcutsRegistered || !isLibraryChord(input)) return
+      event.preventDefault()
+      openWorkspaceWindow()
+    })
   })
 
   loadStore()

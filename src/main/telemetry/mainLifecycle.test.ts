@@ -309,6 +309,27 @@ describe('before-quit hook', () => {
   })
 })
 
+describe('Library shortcut', () => {
+  it('⌘L is not claimed system-wide; it opens the Library only from a focused Gray window', () => {
+    expect([...h.shortcuts.keys()]).not.toContain('CommandOrControl+L')
+    let onInput: ((e: { preventDefault(): void }, input: Record<string, unknown>) => void) | null = null
+    const win = { webContents: { on: (ev: string, fn: typeof onInput) => ev === 'before-input-event' && (onInput = fn) } }
+    for (const fn of h.appHandlers.get('browser-window-created') ?? []) fn({}, win)
+    const before = h.windows.length
+    const press = (input: Record<string, unknown>) => {
+      const e = { prevented: 0, preventDefault() { this.prevented += 1 } }
+      onInput!(e, { type: 'keyDown', key: 'l', meta: false, control: false, alt: false, shift: false, ...input })
+      return e.prevented
+    }
+    const mod = process.platform === 'darwin' ? { meta: true } : { control: true }
+    expect(press({ ...mod, shift: true })).toBe(0)
+    expect(press({ key: 'k', ...mod })).toBe(0)
+    expect(h.windows.length).toBe(before)
+    expect(press(mod)).toBe(1)
+    expect(h.windows.length).toBe(before + 1)
+  })
+})
+
 describe('hide, logout, permission and focus hooks', () => {
   it('Alt+H hides only after the stop/save barrier resolves', async () => {
     const barrier = deferred()
