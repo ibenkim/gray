@@ -229,25 +229,57 @@ const CREDENTIAL_VALUE_RE =
   /^(?:[A-Za-z0-9_-]{32,}|[A-Fa-f0-9]{32,}|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)/
 
 export type SanitizedUrl = {
+  /** `http` or `https`; other schemes are not web destinations and are not kept. */
+  urlScheme?: 'http' | 'https'
   urlHost?: string
   urlPath?: string
   /** Tracking-stripped query; omitted when empty or when URL was rejected. */
   urlQuery?: string
+  /** Short state fragment (e.g. `gid=0`); omitted when absent or not plainly safe. */
+  urlFragment?: string
   /** True when the URL contained credentials / session tokens and must not be stored. */
   rejected?: boolean
 }
 
 /**
- * Canonicalize a URL for capture and address extraction.
- * - Keeps host + path
+ * Path slots that hold a product's stable record id (long, high-entropy by design), checked
+ * before the credential heuristic so a document URL is not rejected as a token.
+ */
+const KNOWN_ID_SLOTS: Array<{ host: RegExp; prev: RegExp }> = [
+  { host: /(^|\.)google\.com$/i, prev: /^d$/ },
+  { host: /(^|\.)figma\.com$/i, prev: /^(file|design|board|proto)$/ }
+]
+
+function isKnownIdSlot(host: string, prev: string | undefined): boolean {
+  return !!prev && KNOWN_ID_SLOTS.some((k) => k.host.test(host) && k.prev.test(prev))
+}
+
+const SAFE_FRAGMENT_RE = /^[A-Za-z0-9_.:=&/-]{1,100}$/
+
+function fragmentHasCredential(f: string): boolean {
+  if (CREDENTIAL_VALUE_RE.test(f)) return true
+  for (const [key, value] of new URLSearchParams(f).entries()) {
+    if (CREDENTIAL_QUERY_KEYS.test(key) || CREDENTIAL_VALUE_RE.test(value)) return true
+  }
+  return false
+}
+
+function safeFragment(f?: string): string | undefined {
+  return f && SAFE_FRAGMENT_RE.test(f) && !fragmentHasCredential(f) ? f : undefined
+}
+
+/**
+ * Canonicalize a URL once, for capture and for revalidating pre-split parts.
+ * - Keeps scheme (http/https only), host, path
  * - Strips tracking params (utm_*, gclid, referrer chains)
- * - Drops ephemeral fragments
- * - Rejects URLs containing session tokens / auth codes (hard rule)
+ * - Keeps a short plain state fragment; drops other fragments
+ * - Rejects URLs carrying credentials anywhere: authority, query, path or fragment
  */
 export function sanitizeUrl(raw?: string | null): SanitizedUrl {
   if (!raw) return {}
   try {
     const u = new URL(raw)
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return {}
     // Embedded credentials in the authority are never kept.
     if (u.username || u.password) return { rejected: true }
 
@@ -261,18 +293,26 @@ export function sanitizeUrl(raw?: string | null): SanitizedUrl {
       kept.append(key, value)
     }
 
-    // Path segments that look like opaque session tokens.
-    for (const segment of u.pathname.split('/')) {
-      if (segment.length >= 40 && CREDENTIAL_VALUE_RE.test(segment)) {
-        return { rejected: true }
-      }
+    // Path segments that look like opaque session tokens (known record-id slots excepted).
+    const segments = u.pathname.split('/')
+    for (let i = 0; i < segments.length; i++) {
+      const segment = segments[i]!
+      if (segment.length < 40 || !CREDENTIAL_VALUE_RE.test(segment)) continue
+      if (isKnownIdSlot(u.hostname, segments[i - 1])) continue
+      return { rejected: true }
     }
+
+    // OAuth implicit grants put tokens in the fragment: reject, never keep a partial.
+    const fragment = u.hash.replace(/^#/, '')
+    if (fragment && fragmentHasCredential(fragment)) return { rejected: true }
 
     const query = kept.toString()
     return {
+      urlScheme: u.protocol === 'http:' ? 'http' : 'https',
       urlHost: truncate(u.host, 200),
       urlPath: truncate(u.pathname, MAX_PATH),
-      urlQuery: query ? truncate(query, 300) : undefined
+      urlQuery: query ? truncate(query, 300) : undefined,
+      urlFragment: safeFragment(fragment)
     }
   } catch {
     return {}
@@ -357,6 +397,7 @@ export function redactEvent(event: TelemetryEvent): TelemetryEvent {
         urlHost: truncate(data.clipboard.urlHost, 200),
         urlPath: truncate(data.clipboard.urlPath, MAX_PATH),
         urlQuery: truncate(data.clipboard.urlQuery, 300),
+        urlFragment: safeFragment(data.clipboard.urlFragment),
         text: data.clipboard.text ? truncate(data.clipboard.text, 500) : undefined
       }
       if (data.clipboard.text) {
@@ -403,6 +444,7 @@ export function redactEvent(event: TelemetryEvent): TelemetryEvent {
     data.stateChangeElement = sanitizeLabel(data.stateChangeElement)
     data.elementIdentifier = sanitizeLabel(data.elementIdentifier)
     data.urlQuery = truncate(data.urlQuery, 300)
+    data.urlFragment = safeFragment(data.urlFragment)
 
     // Key counts are never exported (legacy rows may still carry them).
     delete data.keyCount

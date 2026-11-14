@@ -16,7 +16,8 @@ import {
   extractWorkflow,
   requiresSummaryForStep,
   toEditorWorkflow,
-  usageFromResponse
+  usageFromResponse,
+  withReadiness
 } from './workflow'
 
 const session: TelemetrySessionMeta = {
@@ -845,5 +846,75 @@ describe('M11-A branch evidence and execution readiness', () => {
   it('a declared capture gap is carried into readiness', async () => {
     const w = await run(output(), { ...polished, captureGaps: ['keyboard'] })
     expect(w.readiness?.reasons).toContain('capture_gap:keyboard')
+  })
+
+  const rowStep = (strategy: string) =>
+    step({ category: 'data_entry', intent: 'Fill', position: { strategy, column: null, matchValue: null } })
+  const withList: PolishedSession = {
+    ...polished,
+    actions: polished.actions.map((a) =>
+      a.order === 2 ? { ...a, listContext: { rowIndex: 3, siblingCount: 9, precedingNonEmpty: 3, columnHeader: 'Amount' } } : a
+    )
+  }
+
+  it.each(['first_empty_row', 'match_row'])('%s without recorded list context is dropped and asked', async (strategy) => {
+    const w = await run(output({ steps: [rowStep(strategy)] }))
+    expect(w.steps[0].position).toBeNull()
+    expect(w.questions?.some((q) => q.kind === 'position' && q.relatedStepId === 'step_1')).toBe(true)
+    expect(w.readiness?.reasons).toContain('position_unsupported:step_1')
+  })
+
+  it('a row strategy is kept when the step evidence carries list context, which reaches the model', async () => {
+    const body = prepareWorkflowModelInput(session, withList).body
+    expect(body.acts.find((r) => r.ids.includes('e0'))?.lc).toEqual({ row: 3, of: 9, filled: 3, col: 'Amount' })
+    const w = await run(output({ steps: [rowStep('first_empty_row')] }), withList)
+    expect(w.steps[0].position?.strategy).toBe('first_empty_row')
+    expect(w.readiness?.reasons ?? []).not.toContain('position_unsupported:step_1')
+  })
+})
+
+describe('M11-B address anchors and accounts', () => {
+  const addr = (over: Record<string, unknown> = {}) => ({
+    id: 'addr_1',
+    kind: 'url' as const,
+    template: 'https://docs.google.com/spreadsheets/d/{sheet_id}/edit',
+    params: null,
+    identityAccount: null,
+    identityProvider: null,
+    stability: 'medium' as const,
+    verify: { urlMatches: 'https://docs.google.com/spreadsheets/d/*/edit', elementPresent: { text: 'Invoices', role: null }, accountIndicator: null },
+    fallback: null,
+    health: null,
+    policy: 'auto' as const,
+    needsReview: null,
+    ...over
+  })
+  const wf = (addresses: ReturnType<typeof addr>[]) => ({
+    title: 't',
+    goal: null,
+    summary: 's',
+    outcome: 'unknown' as const,
+    steps: [withWorkflowStepDefaults({ order: 1, id: 'step_1', intent: 'Read', summary: 'x', action: 'x', category: 'navigation', evidenceEventIds: ['e'], confidence: 1 })],
+    warnings: [],
+    addresses
+  })
+  const facts = { salvaged: false, unsourcedBranches: 0, gaps: [] }
+
+  it('an anchored address with no account requirement adds nothing', () => {
+    expect(enumerateWorkflowQuestions(wf([addr()]))).toEqual([])
+    expect(withReadiness(wf([addr()]), facts).readiness).toEqual({ executable: true, reasons: [] })
+  })
+
+  it('no recorded page anchor is a question and blocks execution', () => {
+    const a = addr({ verify: { urlMatches: 'https://docs.google.com/*', elementPresent: null, accountIndicator: null } })
+    const q = enumerateWorkflowQuestions(wf([a]))
+    expect(q.map((x) => x.prompt)).toEqual([expect.stringContaining('docs.google.com')])
+    expect(withReadiness(wf([a]), facts).readiness?.reasons).toEqual(['address_unanchored:addr_1'])
+  })
+
+  it('an identity provider with no recorded account is a question and blocks execution', () => {
+    const a = addr({ identityProvider: 'google' })
+    expect(enumerateWorkflowQuestions(wf([a]))[0]?.prompt).toBe('Which google account should docs.google.com be used with?')
+    expect(withReadiness(wf([a]), facts).readiness?.reasons).toEqual(['account_unknown:addr_1'])
   })
 })

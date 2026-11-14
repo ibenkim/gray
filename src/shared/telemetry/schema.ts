@@ -172,10 +172,12 @@ export type ClipboardContentType = z.infer<typeof ClipboardContentTypeSchema>
 export const ClipboardDataSchema = z
   .object({
     contentType: ClipboardContentTypeSchema,
+    urlScheme: z.enum(['http', 'https']).optional(),
     urlHost: z.string().max(200).optional(),
     urlPath: z.string().max(200).optional(),
     /** Sanitized query kept for address extraction (tracking params stripped). */
     urlQuery: z.string().max(300).optional(),
+    urlFragment: z.string().max(100).optional(),
     charCount: z.number().int().nonnegative().optional(),
     contentHash: z.string().max(64),
     /** Redacted plaintext under size threshold; absent for sensitive/oversized. */
@@ -370,10 +372,12 @@ export const TelemetryEventDataSchema = z
     windowTitle: z.string().max(200).optional(),
     windowBounds: WindowBoundsSchema.optional(),
     display: DisplayInfoSchema.optional(),
+    urlScheme: z.enum(['http', 'https']).optional(),
     urlHost: z.string().max(200).optional(),
     urlPath: z.string().max(200).optional(),
     /** Sanitized query string (tracking + credentials stripped). */
     urlQuery: z.string().max(300).optional(),
+    urlFragment: z.string().max(100).optional(),
     /** False for redirects / automatic navigations. */
     userInitiated: z.boolean().optional(),
     shortcut: z.string().max(64).optional(),

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { SCHEMA_VERSION, type PolishedSession, type TelemetryEvent } from '../../shared/telemetry/schema'
 import { extractAddresses, parameterizePath, resolveAddressTemplate } from './addresses'
+import { redactEvent, sanitizeUrl } from '../../shared/telemetry/sanitize'
 
 function evt(
   partial: Partial<TelemetryEvent> & Pick<TelemetryEvent, 'type' | 'eventId' | 'sequence'>
@@ -177,5 +178,66 @@ describe('resolveAddressTemplate', () => {
         sheet_id: 'ABC'
       })
     ).toBe('https://docs.google.com/spreadsheets/d/ABC/edit')
+  })
+})
+
+describe('M11-B URL canonicalization', () => {
+  const sheetId = '1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms'
+  const nav = (data: TelemetryEvent['data']) => [evt({ type: 'navigation', eventId: 'tevt_n', sequence: 1, data })]
+
+  it('a known record id is not mistaken for a session token; scheme and state fragment are kept', () => {
+    expect(sanitizeUrl(`https://docs.google.com/spreadsheets/d/${sheetId}/edit#gid=0`)).toEqual({
+      urlScheme: 'https',
+      urlHost: 'docs.google.com',
+      urlPath: `/spreadsheets/d/${sheetId}/edit`,
+      urlQuery: undefined,
+      urlFragment: 'gid=0'
+    })
+  })
+
+  it.each([
+    ['a token in an unknown slot', `https://example.com/d/${sheetId}/view`],
+    ['an OAuth fragment', 'https://app.example.com/callback#access_token=abc&state=1'],
+    ['an id_token fragment', 'https://app.example.com/cb#id_token=eyJhbGciOi.eyJzdWIi'],
+    ['an opaque token fragment', `https://app.example.com/#${sheetId}`],
+    ['authority credentials', 'https://user:pw@example.com/']
+  ])('%s is rejected outright, never partially stored', (_n, url) => {
+    expect(sanitizeUrl(url)).toEqual({ rejected: true })
+  })
+
+  it('non-web schemes are not destinations', () => {
+    expect(sanitizeUrl('chrome://settings/passwords')).toEqual({})
+    expect(sanitizeUrl('file:///Users/x/a.pdf')).toEqual({})
+  })
+
+  it('an http destination stays http', () => {
+    const [a] = extractAddresses(nav({ urlScheme: 'http', urlHost: 'intranet.local', urlPath: '/report', headings: ['Report'] }), emptyPolished)
+    expect(a?.template).toBe('http://intranet.local/report')
+    expect(a?.verify.urlMatches).toBe('http://intranet.local/report')
+  })
+
+  it('pre-split parts are revalidated: a credential hidden in a stored path or host yields no address', () => {
+    expect(extractAddresses(nav({ urlHost: 'example.com', urlPath: '/reset?token=abc' }), emptyPolished)).toEqual([])
+    expect(extractAddresses(nav({ urlHost: 'user:pw@example.com', urlPath: '/' }), emptyPolished)).toEqual([])
+    expect(extractAddresses(nav({ urlHost: 'example.com', urlPath: '/a', urlFragment: 'access_token=abc' }), emptyPolished)).toEqual([])
+  })
+
+  it('a stored Google document URL now survives revalidation with its fragment', () => {
+    const [a] = extractAddresses(
+      nav({ urlHost: 'docs.google.com', urlPath: `/spreadsheets/d/${sheetId}/edit`, urlFragment: 'gid=7', headings: ['Invoices'] }),
+      emptyPolished
+    )
+    expect(a?.template).toBe('https://docs.google.com/spreadsheets/d/{sheet_id}/edit#gid=7')
+  })
+
+  it('with no recorded anchor the host is not used as one; the address needs review', () => {
+    const [a] = extractAddresses(nav({ urlHost: 'example.com', urlPath: '/inbox' }), emptyPolished)
+    expect(a?.verify.elementPresent).toBeNull()
+    expect(a?.needsReview).toBe(true)
+  })
+
+  it('the redaction pass drops an unsafe stored fragment', () => {
+    const e = redactEvent(evt({ type: 'navigation', eventId: 'tevt_r', sequence: 1, data: { urlHost: 'a.com', urlFragment: 'access_token=abc' } }))
+    expect(e.data?.urlFragment).toBeUndefined()
   })
 })

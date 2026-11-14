@@ -6,7 +6,7 @@ import {
   type ResolutionPolicy,
   type TelemetryEvent
 } from '../../shared/telemetry/schema'
-import { sanitizeUrl, truncate } from '../../shared/telemetry/sanitize'
+import { sanitizeUrl, truncate, type SanitizedUrl } from '../../shared/telemetry/sanitize'
 
 const MAX_ADDRESSES = 20
 
@@ -55,9 +55,11 @@ const ID_LIKE_RE = /^(?=.*[A-Za-z])(?=.*\d)[A-Za-z0-9_-]{8,}$|^[A-Fa-f0-9]{16,}$
 
 type RawCandidate = {
   kind: AddressKind
+  scheme?: 'http' | 'https'
   host?: string
   path?: string
   query?: string
+  fragment?: string
   filePath?: string
   eventId: string
   appName?: string
@@ -84,26 +86,17 @@ export function extractAddresses(
       e.type === 'click' ||
       e.type === 'screen_changed'
     ) {
-      let host = e.data?.urlHost
-      let path = e.data?.urlPath
-      let query = e.data?.urlQuery
       // Chrome often puts the page URL in AXDocument / documentTitle with no urlHost.
       const titleAsUrl = e.data?.documentTitle || e.data?.windowTitle
-      if (!host && titleAsUrl && /^https?:\/\//i.test(titleAsUrl)) {
-        const sanitized = sanitizeUrl(titleAsUrl)
-        if (!sanitized.rejected && sanitized.urlHost) {
-          host = sanitized.urlHost
-          path = sanitized.urlPath
-          query = sanitized.urlQuery
-        }
-      }
-      // Host/path were already sanitized at capture — do not re-reject stable record ids.
-      if (host) {
+      const url = e.data?.urlHost
+        ? revalidate(e.data)
+        : titleAsUrl && /^https?:\/\//i.test(titleAsUrl)
+          ? sanitizeUrl(titleAsUrl)
+          : null
+      if (url && !url.rejected && url.urlHost) {
         candidates.push({
           kind: 'url',
-          host,
-          path,
-          query,
+          ...urlParts(url),
           eventId: e.eventId,
           appName: e.data?.appName,
           documentTitle: e.data?.documentTitle ?? e.data?.windowTitle,
@@ -120,9 +113,7 @@ export function extractAddresses(
         if (!sanitized.rejected && sanitized.urlHost) {
           candidates.push({
             kind: 'url',
-            host: sanitized.urlHost,
-            path: sanitized.urlPath,
-            query: sanitized.urlQuery,
+            ...urlParts(sanitized),
             eventId: e.eventId,
             appName: e.data?.appName,
             documentTitle: e.data?.documentTitle,
@@ -160,18 +151,17 @@ export function extractAddresses(
   // Clipboard URL destinations are addresses when navigation missed them.
   for (const a of polished.actions) {
     if (a.category !== 'clipboard' || a.clipboard?.contentType !== 'url') continue
-    const host = a.clipboard.urlHost
-    if (!host) continue
-    const path = a.clipboard.urlPath
+    if (!a.clipboard.urlHost) continue
+    const url = revalidate(a.clipboard)
+    if (!url || url.rejected || !url.urlHost) continue
+    const parts = urlParts(url)
     const already = candidates.some(
-      (c) => c.kind === 'url' && c.host === host && (c.path ?? '/') === (path ?? '/')
+      (c) => c.kind === 'url' && c.host === parts.host && (c.path ?? '/') === (parts.path ?? '/')
     )
     if (already) continue
     candidates.push({
       kind: 'url',
-      host,
-      path,
-      query: a.clipboard.urlQuery,
+      ...parts,
       eventId: a.sourceEventIds[0] ?? `clip_${a.order}`,
       appName: a.appName,
       documentTitle: a.documentTitle,
@@ -194,6 +184,28 @@ export function extractAddresses(
   }
 
   return out
+}
+
+/**
+ * Stored parts are untrusted input (legacy rows, other producers): rebuild and run the one
+ * canonicalizer again rather than trusting a pre-split host/path.
+ */
+function revalidate(d: {
+  urlScheme?: 'http' | 'https'
+  urlHost?: string
+  urlPath?: string
+  urlQuery?: string
+  urlFragment?: string
+}): SanitizedUrl | null {
+  if (!d.urlHost || /[/?#@\\\s]/.test(d.urlHost)) return null
+  const path = d.urlPath ? (d.urlPath.startsWith('/') ? d.urlPath : `/${d.urlPath}`) : ''
+  const query = d.urlQuery ? `?${d.urlQuery}` : ''
+  const fragment = d.urlFragment ? `#${d.urlFragment}` : ''
+  return sanitizeUrl(`${d.urlScheme ?? 'https'}://${d.urlHost}${path}${query}${fragment}`)
+}
+
+function urlParts(u: SanitizedUrl): Pick<RawCandidate, 'scheme' | 'host' | 'path' | 'query' | 'fragment'> {
+  return { scheme: u.urlScheme, host: u.urlHost, path: u.urlPath, query: u.urlQuery, fragment: u.urlFragment }
 }
 
 function nearbyHeadings(events: TelemetryEvent[], index: number): string[] {
@@ -222,11 +234,13 @@ function buildUrlAddress(c: RawCandidate, index: number): Address | null {
   if (!c.host) return null
   const path = c.path && c.path !== '/' ? c.path : ''
   const { templatePath, params, needsReview, stability } = parameterizePath(path, c.host)
+  const scheme = c.scheme ?? 'https'
   const querySuffix = c.query ? `?${stripVolatileQuery(c.query)}` : ''
-  const template = truncate(`https://${c.host}${templatePath || '/'}${querySuffix}`, 500)
+  const fragmentSuffix = c.fragment ? `#${c.fragment}` : ''
+  const template = truncate(`${scheme}://${c.host}${templatePath || '/'}${querySuffix}${fragmentSuffix}`, 500)
   if (!template) return null
 
-  const verify = buildVerify(c, templatePath || '/')
+  const verify = buildVerify(c, scheme, templatePath || '/')
   const policy = resolvePolicy(c.host)
   const id = `addr_${index + 1}`
 
@@ -242,7 +256,8 @@ function buildUrlAddress(c: RawCandidate, index: number): Address | null {
     fallback: null,
     health: null,
     policy,
-    needsReview: needsReview || null
+    // A URL with no recorded page anchor cannot be verified on arrival.
+    needsReview: needsReview || !verify.elementPresent || null
   }
 }
 
@@ -443,9 +458,9 @@ function stripVolatileQuery(query: string): string {
   return query.slice(0, 300)
 }
 
-function buildVerify(c: RawCandidate, templatePath: string): AddressVerify {
+function buildVerify(c: RawCandidate, scheme: string, templatePath: string): AddressVerify {
   const patternPath = templatePath.replace(/\{[^}]+\}/g, '*')
-  const urlMatches = truncate(`https://${c.host}${patternPath}`, 300) ?? null
+  const urlMatches = truncate(`${scheme}://${c.host}${patternPath}`, 300) ?? null
 
   const anchorText =
     c.headings[0] ||
@@ -453,16 +468,13 @@ function buildVerify(c: RawCandidate, templatePath: string): AddressVerify {
     c.documentTitle ||
     null
 
+  // No recorded anchor stays absent: a host label is not evidence that the page arrived.
   const elementPresent = anchorText
     ? {
         text: truncate(anchorText, 120) ?? null,
         role: c.buttons.includes(anchorText) ? 'AXButton' : null
       }
-    : {
-        // Mandatory verify — fall back to host label so the field is never empty of intent.
-        text: truncate(c.host?.replace(/^www\./, '') ?? 'page', 120) ?? null,
-        role: null
-      }
+    : null
 
   return {
     urlMatches,

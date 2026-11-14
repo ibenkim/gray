@@ -794,6 +794,8 @@ export class TelemetryRecorder {
       const urlHost = sanitized.rejected ? undefined : sanitized.urlHost
       const urlPath = sanitized.rejected ? undefined : sanitized.urlPath
       const urlQuery = sanitized.rejected ? undefined : sanitized.urlQuery
+      const urlScheme = sanitized.rejected ? undefined : sanitized.urlScheme
+      const urlFragment = sanitized.rejected ? undefined : sanitized.urlFragment
       const windowTitle = sanitizeWindowTitle(win.title)
       const pid = win.owner?.processId
       const commonData = {
@@ -802,9 +804,11 @@ export class TelemetryRecorder {
         pid: typeof pid === 'number' && pid > 0 ? pid : undefined,
         windowTitle,
         documentTitle: windowTitle,
+        urlScheme,
         urlHost,
         urlPath,
-        urlQuery
+        urlQuery,
+        urlFragment
         // M11: a window poll cannot tell a user's navigation from a redirect: userInitiated
         // is left unknown, never asserted.
       }

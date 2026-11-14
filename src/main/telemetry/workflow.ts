@@ -600,15 +600,26 @@ function finalizeParsedWorkflow(
   }
   // Membership before anything else: no placeholder, no coercion, no dropped citations.
   validateAliasEvidence(rawSteps, prepared.evidenceMap)
+  // M11: a row strategy needs recorded list context in the step's own evidence; a row index
+  // alone does not show "first empty" or "matching" row.
+  const listEvidence = new Set(prepared.body.acts.filter((r) => r.lc).flatMap((r) => r.ids))
+  const unsupportedPositions: number[] = []
   const sanitizedSteps = rawSteps
     .map((s, idx) => {
+      let position = s.position && typeof s.position === 'object' ? (s.position as Record<string, unknown>) : null
+      if (
+        (position?.strategy === 'first_empty_row' || position?.strategy === 'match_row') &&
+        !(s.evidenceEventIds as string[]).some((id) => listEvidence.has(id))
+      ) {
+        unsupportedPositions.push(idx)
+        position = null
+      }
       const defaults = withWorkflowStepDefaults({
         ...s,
         // Drop nested fields that commonly fail Zod when the model invents shapes.
         requires: Array.isArray(s.requires) ? s.requires : null,
         params: normalizeStepParams(s.params),
-        position:
-          s.position && typeof s.position === 'object' ? s.position : null,
+        position,
         effect: Array.isArray(s.effect) ? s.effect : null,
         alternatives: Array.isArray(s.alternatives) ? s.alternatives : null,
         order: typeof s.order === 'number' ? s.order : idx + 1,
@@ -739,7 +750,14 @@ function finalizeParsedWorkflow(
     kind: 'branch'
   }))
 
-  const questions = [...(validated.data.questions ?? []), ...branchQuestions].slice(0, 30)
+  const positionQuestions: WorkflowQuestion[] = unsupportedPositions.map((idx) => ({
+    id: `q_position_unsupported_${idx + 1}`,
+    prompt: `Step “${String(expandedSteps[idx]?.summary ?? expandedSteps[idx]?.action ?? idx + 1).slice(0, 200)}” was given a row rule, but no list was recorded there. Which row should it use?`,
+    relatedStepId: expandedSteps[idx]?.id ?? null,
+    kind: 'position'
+  }))
+
+  const questions = [...(validated.data.questions ?? []), ...branchQuestions, ...positionQuestions].slice(0, 30)
 
   const base: ExtractedWorkflow = {
     ...validated.data,
@@ -759,7 +777,8 @@ function finalizeParsedWorkflow(
   return withReadiness(withQuestions(base), {
     salvaged,
     unsourcedBranches: unsourced.length,
-    gaps: prepared.body.gaps ?? []
+    gaps: prepared.body.gaps ?? [],
+    unsupportedPositions: unsupportedPositions.map((idx) => expandedSteps[idx]?.id ?? String(idx + 1))
   })
 }
 
@@ -770,12 +789,18 @@ function finalizeParsedWorkflow(
  */
 export function withReadiness(
   w: ExtractedWorkflow,
-  facts: { salvaged: boolean; unsourcedBranches: number; gaps: string[] }
+  facts: { salvaged: boolean; unsourcedBranches: number; gaps: string[]; unsupportedPositions?: string[] }
 ): ExtractedWorkflow {
   const reasons: string[] = []
   if (facts.salvaged) reasons.push('salvaged_output')
   if (facts.unsourcedBranches > 0) reasons.push('unsourced_branch')
   for (const g of facts.gaps) reasons.push(`capture_gap:${g}`)
+  for (const id of facts.unsupportedPositions ?? []) reasons.push(`position_unsupported:${id}`)
+  for (const a of w.addresses ?? []) {
+    // An address is a destination, not a verified arrival or an authorized identity.
+    if (a.kind === 'url' && !a.verify.elementPresent) reasons.push(`address_unanchored:${a.id}`)
+    if (a.identityProvider && !a.identityAccount) reasons.push(`account_unknown:${a.id}`)
+  }
   if ((w.questions ?? []).length > 0) reasons.push('open_questions')
   for (const st of w.steps) {
     // Navigation resolves a precondition; it is not an executable intent.
@@ -858,7 +883,33 @@ export function enumerateWorkflowQuestions(workflow: ExtractedWorkflow): Workflo
     }
   }
 
+  for (const a of workflow.addresses ?? []) {
+    const where = addressHost(a.template)
+    if (a.kind === 'url' && !a.verify.elementPresent) {
+      push({
+        prompt: `Nothing recorded on ${where} shows which page should have loaded. What should be visible once it has?`,
+        relatedStepId: null,
+        kind: 'other'
+      })
+    }
+    if (a.identityProvider && !a.identityAccount) {
+      push({
+        prompt: `Which ${a.identityProvider} account should ${where} be used with?`,
+        relatedStepId: null,
+        kind: 'other'
+      })
+    }
+  }
+
   return questions
+}
+
+function addressHost(template: string): string {
+  try {
+    return new URL(template.replace(/\{[^}]+\}/g, 'x')).host
+  } catch {
+    return template.slice(0, 80)
+  }
 }
 
 function mergeQuestions(

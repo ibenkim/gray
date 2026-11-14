@@ -84,9 +84,11 @@ export class ClipboardWatcher {
 
     const clipboardData: ClipboardData = {
       contentType,
+      urlScheme: sanitized.urlScheme,
       urlHost: sanitized.urlHost,
       urlPath: sanitized.urlPath,
       urlQuery: sanitized.urlQuery,
+      urlFragment: sanitized.urlFragment,
       charCount: trimmed.length,
       contentHash,
       text: persistedText

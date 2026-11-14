@@ -26,13 +26,14 @@ const EVIDENCE_CONTRACT = `Evidence contract (strict):
 
 export const WORKFLOW_INSTRUCTIONS = `Extract an executable L2 intent workflow from compact telemetry JSON.
 
-Schema: screens[], segs[].{i,kind,a,d,acts[]}, acts[].{i,c,ids,ty,t,a,d,e,r,h,ct,tx,k,sb,sa,w,tr,x,y,wx,wy,op,inf,v,nt,mk,l1,cp}, vars[], addrs[].
+Schema: screens[], segs[].{i,kind,a,d,acts[]}, acts[].{i,c,ids,ty,t,a,d,e,r,h,ct,tx,k,sb,sa,w,tr,x,y,wx,wy,op,inf,v,nt,mk,l1,cp,lc}, vars[], addrs[].
 c codes: nav=navigation act=interaction in=input sub=submission sc=shortcut err=error clip=clipboard.
 gaps[] (optional) lists capture sources NOT observed in this recording, e.g. keyboard = typing and shortcuts were not captured. Missing evidence is not absence: never infer that no typing happened, and add no typed values.
 ty codes: nav|act|type|click|copy|paste|sub|save|sc|err|clip. tr: ax|coords|none (omit means ax).
 k=inputKind (email|date|url|text|…). w=preceding wait ms. sb/sa reference screens[].id. elided=true means low-value acts were dropped.
 addrs[] are deterministic destinations already extracted — reference them by id in requires[].ref; do not invent URLs.
 x/y are recorded screen click coordinates; wx/wy are offsets inside the window. Prefer describing positional clicks via these fields when tr=coords.
+lc = recorded list context {row, of=row count, filled=non-empty rows above, col=column header}. first_empty_row/match_row need lc on the step's evidence; without it, leave position null (it is asked as a question).
 
 Intent verbs (REQUIRED on every step — pick exactly one):
   Locate | Read | Transform | Fill | Create | Decide | Verify | Commit | Wait
@@ -69,7 +70,7 @@ Rules:
 
 ${EVIDENCE_CONTRACT}`
 
-export const WORKFLOW_INSTRUCTIONS_VERSION = 10 as const
+export const WORKFLOW_INSTRUCTIONS_VERSION = 11 as const
 
 /** Pass 1 — assign intent verbs and coarse step boundaries. */
 export const CLASSIFY_INSTRUCTIONS = `Classify telemetry into L2 intent steps.
@@ -96,7 +97,7 @@ export const EXTRACT_INSTRUCTIONS = `Enrich classified intent steps into a full 
 Input JSON includes: telemetry (compact), addrs[] (authoritative destinations), classified (prior pass).
 For every step fill when evidenced:
   requires[] (ref must be an addrs[].id when navigating to a known destination; policy auto|assist|stage),
-  position, effect[], params, idempotencyKey, onFail, authorization,
+  position (first_empty_row/match_row only when the step's acts carry lc), effect[], params, idempotencyKey, onFail, authorization,
   plus objective/actionType/target/input/preconditions/expectedChange/completionCheck/dependsOnSteps/retryHint.
 Echo addresses from addrs[]. Set commits/writes/inputs/authorizationScope when clear.
 Browser steps: set requires.ref to the matching addrs[].id (Drive/Sheets/Docs URL) whenever evidence shows that host/path.
@@ -108,7 +109,7 @@ FORBIDDEN as intent: navigate/click/open (resolvers only).
 
 ${EVIDENCE_CONTRACT}`
 
-export const EXTRACT_INSTRUCTIONS_VERSION = 3 as const
+export const EXTRACT_INSTRUCTIONS_VERSION = 4 as const
 
 /** Pass 3 — enumerate open questions (model-assisted; deterministic pass also runs). */
 export const QUESTION_INSTRUCTIONS = `List WorkflowQuestion items for unresolved ambiguity.

@@ -83,6 +83,8 @@ export type CompactModelAction = {
   mk?: string
   l1?: string
   cp?: string
+  /** Recorded list context: row index, row count, filled rows above, column header. */
+  lc?: { row?: number; of?: number; filled?: number; col?: string }
 }
 
 export type CompactModelAddress = {
@@ -342,6 +344,16 @@ function packAction(
   if (a.l1Op) row.l1 = a.l1Op
   const pairId = sanitizeModelString(a.clipboardPairId ?? null, 40)
   if (pairId) row.cp = pairId
+  const list = a.listContext
+  if (list) {
+    const lc: NonNullable<CompactModelAction['lc']> = {}
+    if (list.rowIndex != null) lc.row = list.rowIndex
+    if (list.siblingCount != null) lc.of = list.siblingCount
+    if (list.precedingNonEmpty != null) lc.filled = list.precedingNonEmpty
+    const col = sanitizeModelString(list.columnHeader ?? null, 40)
+    if (col) lc.col = col
+    if (Object.keys(lc).length) row.lc = lc
+  }
 
   return row
 }
