@@ -26,7 +26,8 @@ const displays = [
 
 // active-win is a native module and needs screen-recording permission; the
 // recorder must work without it for these tests.
-vi.mock('active-win', () => ({ default: async () => undefined }))
+const win = vi.hoisted(() => ({ current: undefined as undefined | Record<string, unknown> }))
+vi.mock('active-win', () => ({ default: async () => win.current }))
 
 import { TelemetryRecorder } from './capture'
 import type { InteractionPartial, InteractionProvider } from './providers'
@@ -224,5 +225,27 @@ describe('M9 display binding', () => {
     expect(shown[1]).toEqual({ id: 2, x: -1920, y: -300, width: 1920, height: 1080, scale: 1, binding: 'event_point' })
     // No display contains it: no display is claimed (never the primary by default).
     expect(shown[2]).toBeUndefined()
+  })
+})
+
+describe('M11 polled navigation provenance', () => {
+  it('a window poll never asserts the navigation was user initiated', async () => {
+    win.current = {
+      title: 'Fixture page',
+      owner: { name: 'Safari', processId: 4242, bundleId: 'com.apple.Safari' },
+      url: 'https://example.com/a',
+      bounds: { x: 0, y: 0, width: 800, height: 600 }
+    }
+    try {
+      const provider = new FakeInteractionProvider(true)
+      const { recorder, events } = await startRecorder(provider)
+      await vi.waitFor(() => expect(events.some((e) => e.type === 'app_switch')).toBe(true))
+      const polled = events.filter((e) => e.type === 'app_switch' || e.type === 'navigation')
+      expect(polled.length).toBeGreaterThan(0)
+      for (const e of polled) expect(e.data?.userInitiated).toBeUndefined()
+      await recorder.stopRecording()
+    } finally {
+      win.current = undefined
+    }
   })
 })

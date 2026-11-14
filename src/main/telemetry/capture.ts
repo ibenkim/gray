@@ -804,8 +804,9 @@ export class TelemetryRecorder {
         documentTitle: windowTitle,
         urlHost,
         urlPath,
-        urlQuery,
-        userInitiated: true as const
+        urlQuery
+        // M11: a window poll cannot tell a user's navigation from a redirect: userInitiated
+        // is left unknown, never asserted.
       }
 
       if (isFirst || appChanged) {

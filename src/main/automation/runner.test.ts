@@ -848,6 +848,17 @@ describe('M9: a point op acts only in the verified recorded app', () => {
     expect(r.calls).toContain('keystroke:Cmd+L')
   })
 
+  it('M11: a press recorded without its modifiers is never replayed (click_at or AXPress)', async () => {
+    for (const op of [
+      { op: 'click_at' as const, appName: 'Figma', ...anchored, pointerSource: 'poll' as const },
+      { op: 'activate_element' as const, appName: 'Figma', elementLabel: 'Row', pointerSource: 'poll' as const }
+    ]) {
+      const r = await run(op, (a) => (a.windowBoundsResult = { x: 0, y: 0, width: 800, height: 600 }))
+      expect(r.calls).toEqual([])
+      expect(r.failed).toMatchObject({ message: expect.stringContaining('modifier keys') })
+    }
+  })
+
   it('the activate_element coordinate fallback needs activation and the live window', async () => {
     const r = await run(
       { op: 'activate_element', appName: 'Figma', elementLabel: 'Share', ...anchored },

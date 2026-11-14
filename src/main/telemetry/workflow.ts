@@ -625,6 +625,23 @@ function finalizeParsedWorkflow(
       return defaults
     })
 
+  // M11: a branch needs recorded evidence. There is no cross-run diff artifact, so cross_run
+  // is never sourced; narration/user branches must cite known evidence. Others become questions.
+  const unsourced: Array<Record<string, unknown>> = []
+  const sourcedBranches = (Array.isArray(raw.branches) ? raw.branches : [])
+    .filter((b): b is Record<string, unknown> => !!b && typeof b === 'object')
+    .flatMap((b) => {
+      const ids = Array.isArray(b.evidenceEventIds)
+        ? b.evidenceEventIds.filter((id): id is string => typeof id === 'string')
+        : []
+      const known = ids.length > 0 && ids.every((id) => prepared.evidenceMap.has(id))
+      if (b.source === 'cross_run' || !known) {
+        unsourced.push(b)
+        return []
+      }
+      return [{ ...b, evidenceEventIds: ids.map((id) => prepared.evidenceMap.get(id)!) }]
+    })
+
   const withDefaults = {
     title:
       typeof raw.title === 'string' && raw.title.trim() ? raw.title : 'Untitled workflow',
@@ -653,13 +670,15 @@ function finalizeParsedWorkflow(
       raw.authorizationScope && typeof raw.authorizationScope === 'object'
         ? raw.authorizationScope
         : null,
-    branches: Array.isArray(raw.branches) ? raw.branches : null,
+    branches: sourcedBranches.length ? sourcedBranches : null,
     questions: Array.isArray(raw.questions) ? raw.questions : null,
     variables: Array.isArray(raw.variables) ? raw.variables : null
   }
 
+  let salvaged = false
   let validated = ExtractedWorkflowSchema.safeParse(withDefaults)
   if (!validated.success) {
+    salvaged = true
     // Salvage: strip complex nested L3 fields that often fail, keep core steps.
     const preSalvageIssues = validated.error.issues
       .slice(0, 6)
@@ -706,8 +725,26 @@ function finalizeParsedWorkflow(
     })
   )
 
+  // A kept branch must sit at a step that exists.
+  const stepIds = new Set(expandedSteps.map((st) => st.id))
+  const branches = (validated.data.branches ?? []).filter((b) => {
+    if (stepIds.has(b.atStepId)) return true
+    unsourced.push(b)
+    return false
+  })
+  const branchQuestions: WorkflowQuestion[] = unsourced.slice(0, 10).map((b, i) => ({
+    id: `q_branch_unsourced_${i + 1}`,
+    prompt: `A condition was suggested (${String(b.condition ?? '').slice(0, 200) || 'unstated'}) but nothing recorded shows it. When should this path apply?`,
+    relatedStepId: typeof b.atStepId === 'string' && stepIds.has(b.atStepId) ? b.atStepId : null,
+    kind: 'branch'
+  }))
+
+  const questions = [...(validated.data.questions ?? []), ...branchQuestions].slice(0, 30)
+
   const base: ExtractedWorkflow = {
     ...validated.data,
+    branches: branches.length ? branches : null,
+    questions: questions.length ? questions : null,
     steps: expandedSteps,
     addresses: addresses.length ? addresses : null,
     variables:
@@ -719,7 +756,32 @@ function finalizeParsedWorkflow(
   }
 
   if (opts.skipQuestions) return base
-  return withQuestions(base)
+  return withReadiness(withQuestions(base), {
+    salvaged,
+    unsourcedBranches: unsourced.length,
+    gaps: prepared.body.gaps ?? []
+  })
+}
+
+/**
+ * M11 execution readiness, decided here and never by the model: a salvaged parse, an
+ * unsourced branch, a capture gap, an open question, or a non-navigation step without one
+ * supported intent verb each make the interpretation readable but not executable.
+ */
+export function withReadiness(
+  w: ExtractedWorkflow,
+  facts: { salvaged: boolean; unsourcedBranches: number; gaps: string[] }
+): ExtractedWorkflow {
+  const reasons: string[] = []
+  if (facts.salvaged) reasons.push('salvaged_output')
+  if (facts.unsourcedBranches > 0) reasons.push('unsourced_branch')
+  for (const g of facts.gaps) reasons.push(`capture_gap:${g}`)
+  if ((w.questions ?? []).length > 0) reasons.push('open_questions')
+  for (const st of w.steps) {
+    // Navigation resolves a precondition; it is not an executable intent.
+    if (st.category !== 'navigation' && !st.intent) reasons.push(`intent_missing:${st.id ?? st.order}`)
+  }
+  return { ...w, readiness: { executable: reasons.length === 0, reasons: reasons.slice(0, 40) } }
 }
 
 /** Merge model questions with the deterministic question pass. */

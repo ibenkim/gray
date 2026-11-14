@@ -1607,7 +1607,8 @@ export function groundPointIdentity(
     windowTitle: null,
     clickButton: null,
     clickCount: null,
-    clickModifiers: null
+    clickModifiers: null,
+    pointerSource: null
   }
   return ops.map((op) => {
     if (op.op !== 'click_at' && op.op !== 'scroll' && op.op !== 'activate_element') return op
@@ -1626,7 +1627,9 @@ export function groundPointIdentity(
       // Button, count and modifiers are what was observed, never a proposal (middle stays middle).
       clickButton: f.clickButton ?? null,
       clickCount: f.clickCount ?? null,
-      clickModifiers: f.clickModifiers ?? null
+      clickModifiers: f.clickModifiers ?? null,
+      // A polled press has unknown modifiers/count: carried so the runner can refuse it.
+      pointerSource: action.pointerSource ?? null
     }
   })
 }

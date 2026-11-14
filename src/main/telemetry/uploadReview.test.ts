@@ -534,7 +534,7 @@ describe('evidence contract (M1-HF2)', () => {
     const store = await savedFixture()
     const r = await prepareReview(store, SID, 'test-model')
     if (!r.ok) throw new Error('prepare failed')
-    expect(PROMPT_VERSION.startsWith('c2-e2-w9-')).toBe(true)
+    expect(PROMPT_VERSION.startsWith('c2-e3-w10-')).toBe(true)
     const { reviewDigest } = await import('./uploadReview')
     const { digest: _d, revision, preparedAt, ...content } = r.review
     const older = { ...content, promptVersion: 'c1-e1-w8-00000000' }

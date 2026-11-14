@@ -397,6 +397,8 @@ export class AutomationRunner {
       }
       case 'activate_element': {
         if (!op.elementLabel) return { ok: false, error: 'missing_label' }
+        // M11: a press seen without its modifiers (e.g. a Cmd-click) is not a known operation.
+        if (op.pointerSource === 'poll') return { ok: false, error: 'click_details_unknown' }
         // A recorded middle press is not an AXPress either: unsupported, before any effect.
         if (op.clickButton === 'middle') return { ok: false, error: 'click_unsupported' }
         // The recorded app must be verified frontmost before any press, keystroke or click.
@@ -431,6 +433,7 @@ export class AutomationRunner {
         if (!this.actuator.clickAt) return { ok: false, error: 'click_unsupported' }
         // Middle click is not replayable; never convert it to a left click.
         if (op.clickButton === 'middle') return { ok: false, error: 'click_unsupported' }
+        if (op.pointerSource === 'poll') return { ok: false, error: 'click_details_unknown' }
         // Coordinates are meaningful only in the recorded app: stop if it cannot be activated.
         const activated = await this.activateRecordedApp(op, 120)
         if (!activated.ok) return activated
@@ -783,6 +786,7 @@ export function toFailureCode(error?: string): RunFailureCode {
       return 'address_stale'
     case 'missing_variable':
     case 'missing_condition':
+    case 'click_details_unknown':
       return 'precondition_unmet'
     case 'press_failed':
     case 'click_unsupported':
@@ -918,6 +922,8 @@ function humanError(code?: string): string {
       return 'Could not click the element.'
     case 'out_of_scope':
       return 'This destination is outside the authorized scope.'
+    case 'click_details_unknown':
+      return 'This click was recorded without its modifier keys; do it yourself or re-record it.'
     default:
       return code ? `Automation error: ${code}` : ''
   }

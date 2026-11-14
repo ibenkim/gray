@@ -748,3 +748,102 @@ describe('processSessionWorkflow', () => {
     expect(meta?.processingStatus).toBe('complete')
   })
 })
+
+describe('M11-A branch evidence and execution readiness', () => {
+  const config = {
+    storage: 'file' as const,
+    devDir: '/tmp',
+    openaiApiKey: 'sk-abcdefghijklmnopqrstuvwxyz12',
+    openaiModel: 'gpt-5.6-luna',
+    isDev: true,
+    isPackaged: false
+  }
+  const step = (over: Record<string, unknown> = {}) =>
+    withWorkflowStepDefaults({
+      order: 1,
+      id: 'step_1',
+      intent: 'Locate',
+      summary: 'Open Terminal',
+      action: 'Opened a Terminal window',
+      category: 'navigation',
+      appName: 'Terminal',
+      evidenceEventIds: ['e0'],
+      confidence: 0.9,
+      ...over
+    })
+  const output = (over: Record<string, unknown> = {}) => ({
+    title: 'Synthetic',
+    goal: null,
+    summary: 'Synthetic workflow',
+    outcome: 'unknown',
+    steps: [step()],
+    warnings: [],
+    variables: null,
+    addresses: null,
+    commits: null,
+    writes: null,
+    inputs: null,
+    authorizationScope: null,
+    branches: null,
+    questions: null,
+    ...over
+  })
+  async function run(parsed: unknown, input: PolishedSession = polished) {
+    const store = new InMemoryTelemetryStore()
+    const parse = vi.fn(async () => ({ output_parsed: parsed }))
+    const { workflow } = await extractWorkflow(store, config, session, input, {
+      createClient: () => ({ responses: { parse } })
+    })
+    return workflow
+  }
+  const branch = (over: Record<string, unknown>) => ({
+    id: 'b1',
+    atStepId: 'step_1',
+    condition: 'if the window is already open',
+    source: 'narration',
+    confidence: 0.6,
+    evidenceEventIds: ['e0'],
+    ...over
+  })
+
+  it('a clean, fully sourced interpretation is executable', async () => {
+    const w = await run(output())
+    expect(w.readiness).toEqual({ executable: true, reasons: [] })
+  })
+
+  it('keeps a narration branch only with known evidence, mapped to canonical ids', async () => {
+    const w = await run(output({ branches: [branch({})] }))
+    expect(w.branches?.[0].evidenceEventIds).toEqual(['tevt_501ade3e-d8f9-4f7f-88cc-0783cbc54640'])
+    expect(w.readiness?.executable).toBe(true)
+  })
+
+  it.each([
+    ['cross_run (no diff artifact exists)', branch({ source: 'cross_run' })],
+    ['no evidence', branch({ evidenceEventIds: null })],
+    ['unknown evidence', branch({ evidenceEventIds: ['e99'] })],
+    ['an unknown step', branch({ atStepId: 'step_404' })]
+  ])('a branch with %s becomes a question and blocks execution', async (_n, b) => {
+    const w = await run(output({ branches: [b] }))
+    expect(w.branches).toBeNull()
+    expect(w.questions?.some((q) => q.kind === 'branch' && q.prompt.includes('nothing recorded shows it'))).toBe(true)
+    expect(w.readiness).toMatchObject({ executable: false })
+    expect(w.readiness?.reasons).toEqual(expect.arrayContaining(['unsourced_branch', 'open_questions']))
+  })
+
+  it('a non-navigation step without an intent verb is not executable', async () => {
+    const w = await run(output({ steps: [step({ category: 'data_entry', intent: null })] }))
+    expect(w.readiness?.reasons).toContain('intent_missing:step_1')
+  })
+
+  it('a salvaged parse is readable but never executable', async () => {
+    const w = await run(output({ authorizationScope: { destinations: 'not-an-array' } }))
+    expect(w.steps).toHaveLength(1)
+    expect(w.readiness?.reasons).toContain('salvaged_output')
+    expect(w.readiness?.executable).toBe(false)
+  })
+
+  it('a declared capture gap is carried into readiness', async () => {
+    const w = await run(output(), { ...polished, captureGaps: ['keyboard'] })
+    expect(w.readiness?.reasons).toContain('capture_gap:keyboard')
+  })
+})

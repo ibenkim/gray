@@ -47,7 +47,7 @@ Required step fields (nullable only when evidence truly absent):
 Also fill legacy fields when known: objective, actionType, targetRole/Label, input*, preconditions, expectedChange, completionCheck, dependsOnSteps, retryHint, alternatives, needsClarification.
 
 Workflow-level: addresses (echo addrs[]), commits[] (step ids), writes[], inputs[] (variable keys),
-authorizationScope, branches[] (source REQUIRED: narration|cross_run|user — else emit a question, not a branch),
+authorizationScope, branches[] (source narration|user and evidenceEventIds citing the acts[].ids that show the condition — else emit a question, not a branch; cross_run is never available),
 questions[] for unresolved ambiguity.
 
 Rules:
@@ -69,7 +69,7 @@ Rules:
 
 ${EVIDENCE_CONTRACT}`
 
-export const WORKFLOW_INSTRUCTIONS_VERSION = 9 as const
+export const WORKFLOW_INSTRUCTIONS_VERSION = 10 as const
 
 /** Pass 1 — assign intent verbs and coarse step boundaries. */
 export const CLASSIFY_INSTRUCTIONS = `Classify telemetry into L2 intent steps.
@@ -101,14 +101,14 @@ For every step fill when evidenced:
 Echo addresses from addrs[]. Set commits/writes/inputs/authorizationScope when clear.
 Browser steps: set requires.ref to the matching addrs[].id (Drive/Sheets/Docs URL) whenever evidence shows that host/path.
 Keep create, rename, and cell-entry as separate steps with their own evidenceEventIds.
-branches[] only with source narration|cross_run|user; otherwise omit (questions come next).
+branches[] only with source narration|user and evidenceEventIds (acts[].ids) showing the condition; otherwise omit (questions come next).
 Preserve classified intent/summary/ids/evidence. Never invent UI or evidence.
 classified.steps[].evidenceEventIds already use the same acts[].ids aliases as telemetry.
 FORBIDDEN as intent: navigate/click/open (resolvers only).
 
 ${EVIDENCE_CONTRACT}`
 
-export const EXTRACT_INSTRUCTIONS_VERSION = 2 as const
+export const EXTRACT_INSTRUCTIONS_VERSION = 3 as const
 
 /** Pass 3 — enumerate open questions (model-assisted; deterministic pass also runs). */
 export const QUESTION_INSTRUCTIONS = `List WorkflowQuestion items for unresolved ambiguity.

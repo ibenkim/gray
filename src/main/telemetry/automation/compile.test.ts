@@ -1328,13 +1328,19 @@ describe('validateAndGroundScript', () => {
           clickButton: 'middle',
           clickCount: 1
         },
+        {
+          order: 3, text: 'Clicked Row', category: 'interaction', timestamp: '2026-07-29T04:28:48.548Z',
+          sourceEventIds: ['tevt_p'], appName: 'Figma', elementLabel: 'Row', clickX: 5, clickY: 5,
+          clickWindowX: 5, clickWindowY: 5, windowWidth: 800, windowHeight: 600,
+          targetWindowTitle: 'Recorded document', pointerSource: 'poll'
+        },
         { order: 2, text: 'Pressed Escape', category: 'interaction', timestamp: '2026-07-29T04:28:47.548Z', sourceEventIds: ['tevt_k'], appName: 'Figma' }
       ]
     }
     const wf: ExtractedWorkflow = {
       ...workflow,
       variables: [],
-      steps: [{ order: 1, action: 'Click Share', category: 'navigation', appName: 'Figma', evidenceEventIds: ['tevt_c', 'tevt_k'], confidence: 0.8 }]
+      steps: [{ order: 1, action: 'Click Share', category: 'navigation', appName: 'Figma', evidenceEventIds: ['tevt_c', 'tevt_k', 'tevt_p'], confidence: 0.8 }]
     }
     const base = {
       stepOrder: 1, confidence: 0.8, timeoutMs: 10000, appName: 'Figma', appBundleId: null, url: null,
@@ -1348,6 +1354,7 @@ describe('validateAndGroundScript', () => {
           { ...base, op: 'click_at' as const, evidenceEventIds: ['tevt_c'], label: 'Click', elementLabel: null, clickX: 1, clickY: 2, clickWindowX: 1, clickWindowY: 2, windowWidth: 10, windowHeight: 10, windowTitle: 'Other document', clickButton: 'left' as const, clickCount: 2 },
           { ...base, op: 'activate_element' as const, evidenceEventIds: ['tevt_c'], label: 'Press', elementLabel: 'Share', clickX: null, clickY: null },
           // No click evidence: no point and no window survive.
+          { ...base, op: 'click_at' as const, evidenceEventIds: ['tevt_p'], label: 'Polled', elementLabel: null, clickX: 5, clickY: 5 },
           { ...base, op: 'click_at' as const, evidenceEventIds: ['tevt_k'], label: 'Invented', elementLabel: null, clickX: 7, clickY: 8, windowTitle: 'Other document' }
         ],
         warnings: []
@@ -1360,8 +1367,11 @@ describe('validateAndGroundScript', () => {
     // R2: the observed middle button and count win over the proposal.
     expect(points[0]).toMatchObject({ clickButton: 'middle', clickCount: 1 })
     expect(points[1]).toMatchObject({ windowTitle: 'Recorded document' })
+    // M11: the evidence's pointer provenance travels with the op.
+    expect(points[0].pointerSource ?? null).toBe(null)
     // The op with only non-click evidence (labels are normalised, so by position).
-    expect(script.ops[2]).toMatchObject({ op: 'click_at', clickX: null, clickY: null, windowTitle: null, clickButton: null })
+    expect(script.ops[2]).toMatchObject({ op: 'click_at', pointerSource: 'poll', clickModifiers: null })
+    expect(script.ops[3]).toMatchObject({ op: 'click_at', clickX: null, clickY: null, windowTitle: null, clickButton: null })
   })
 
   it('fills set_clipboard literalText from in-memory clipboard map', () => {

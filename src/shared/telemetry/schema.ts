@@ -1222,11 +1222,34 @@ export const WorkflowBranchSchema = z
     condition: z.string().max(300),
     /** Required — narration vs cross-run; missing source → question, not branch. */
     source: z.enum(['narration', 'cross_run', 'user']),
-    confidence: z.number().min(0).max(1)
+    confidence: z.number().min(0).max(1),
+    /**
+     * M11: recorded evidence (canonical event ids) the branch rests on. New interpretations
+     * keep a branch only with known evidence; legacy stored branches have none.
+     */
+    evidenceEventIds: z.array(z.string().max(80)).max(10).optional()
   })
   .strict()
 
 export type WorkflowBranch = z.infer<typeof WorkflowBranchSchema>
+
+/** Model-facing branch: evidence aliases are required-nullable (Structured Outputs). */
+export const ModelWorkflowBranchSchema = WorkflowBranchSchema.extend({
+  evidenceEventIds: z.array(z.string().max(80)).max(10).nullable()
+}).strict()
+
+/**
+ * M11: whether an interpretation may be executed, decided deterministically. Schema parse
+ * success is not readiness; legacy workflows without this are not executable.
+ */
+export const WorkflowReadinessSchema = z
+  .object({
+    executable: z.boolean(),
+    reasons: z.array(z.string().max(120)).max(40)
+  })
+  .strict()
+
+export type WorkflowReadiness = z.infer<typeof WorkflowReadinessSchema>
 
 export const AuthorizationScopeSchema = z
   .object({
@@ -1272,7 +1295,8 @@ export const ExtractedWorkflowSchema = z
     inputs: z.array(z.string().max(40)).max(20).nullable(),
     authorizationScope: AuthorizationScopeSchema.nullable(),
     branches: z.array(WorkflowBranchSchema).max(20).nullable(),
-    questions: z.array(WorkflowQuestionSchema).max(30).nullable()
+    questions: z.array(WorkflowQuestionSchema).max(30).nullable(),
+    readiness: WorkflowReadinessSchema.optional()
   })
   .strict()
 
@@ -1298,7 +1322,7 @@ export const ModelExtractedWorkflowSchema = z
     writes: z.array(z.string().max(80)).max(20).nullable(),
     inputs: z.array(z.string().max(40)).max(20).nullable(),
     authorizationScope: AuthorizationScopeSchema.nullable(),
-    branches: z.array(WorkflowBranchSchema).max(20).nullable(),
+    branches: z.array(ModelWorkflowBranchSchema).max(20).nullable(),
     questions: z.array(WorkflowQuestionSchema).max(30).nullable()
   })
   .strict()
@@ -1550,6 +1574,8 @@ export const AutomationOpSchema = z
      * window of the verified app with exactly this title; without it the point is unresolved.
      */
     windowTitle: z.string().max(300).nullable().optional(),
+    /** M11: `poll` = the press was observed without its count/modifiers; not replayable. */
+    pointerSource: z.enum(['monitor', 'poll']).nullable().optional(),
     clickButton: z.enum(['left', 'right', 'middle']).nullable().optional(),
     clickCount: z.number().int().positive().max(10).nullable().optional(),
     /** Modifier flags for click_at — all fields required-nullable for Structured Outputs. */
