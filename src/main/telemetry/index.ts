@@ -850,7 +850,7 @@ async function runInterpretation(
   await broadcastRecording(sessionId)
 }
 
-function requireSessionOwner(
+export function requireSessionOwner(
   ownerEmail?: string
 ): { ok: true; email?: string } | { ok: false; error: string } {
   const session = getSnapshot().session
@@ -1553,6 +1553,8 @@ export function registerTelemetryIpc(): void {
         )
         await syncEditorStepsToStoredWorkflow(store, sessionId, editorSteps)
       }
+      // An edit voids the reviewed revision: a run of this workflow stops.
+      if (stale) (await import('../automation')).stopAutomationRun(sessionId)
       if (!store.markAutomationStale) return { ok: false, error: 'Automation store unavailable' }
       const updated = await store.markAutomationStale(sessionId, stale)
       return updated

@@ -101,8 +101,8 @@ export function logProcessingFailure(scope: string, err: unknown): ProcessingErr
 }
 
 /**
- * M5 hold: live recorded-workflow execution needs a main-owned reviewed run contract (M12/M13).
- * Nothing ran and nothing on screen was touched by this request.
+ * A recorded run was refused by main's run review (M12). Nothing ran and nothing on screen was
+ * touched by this request.
  */
 export function runContractRequired(sessionId?: string) {
   return {
@@ -110,6 +110,6 @@ export function runContractRequired(sessionId?: string) {
     sessionId,
     errorCode: 'RUN_CONTRACT_REQUIRED' as const,
     error:
-      'Running recorded workflows is unavailable in this build until run review is added. Nothing was run.'
+      'This workflow hasn’t passed run review. Nothing was run.'
   }
 }

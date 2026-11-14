@@ -13,12 +13,24 @@ const h = vi.hoisted(() => ({
   store: null as unknown as InMemoryTelemetryStore,
   runnerStarts: 0,
   actuatorUses: 0,
-  parse: vi.fn()
+  parse: vi.fn(),
+  runnerOpts: [] as any[],
+  controls: [] as string[],
+  dialogs: [] as any[],
+  dialog: async () => ({ response: 1 }),
+  axTrusted: true,
+  ownerOk: true
 }))
 
 vi.mock('electron', () => ({
   app: { isPackaged: false, getPath: () => '/nonexistent-test-path' },
   BrowserWindow: { getAllWindows: () => [] },
+  dialog: {
+    showMessageBox: (opts: unknown) => {
+      h.dialogs.push(opts)
+      return h.dialog()
+    }
+  },
   ipcMain: {
     handle: (channel: string, fn: (...args: unknown[]) => unknown) => h.handlers.set(channel, fn)
   }
@@ -46,7 +58,8 @@ vi.mock('../telemetry', () => ({
     isDev: true,
     isPackaged: false
   }),
-  getTelemetryRecorder: () => null
+  getTelemetryRecorder: () => null,
+  requireSessionOwner: () => (h.ownerOk ? { ok: true } : { ok: false, error: 'Session ownership mismatch' })
 }))
 
 vi.mock('./JxaActuator', () => ({
@@ -56,15 +69,31 @@ vi.mock('./JxaActuator', () => ({
     }
     static isAccessibilityTrusted() {
       h.actuatorUses += 1
-      return true
+      return h.axTrusted
     }
   }
 }))
 
 vi.mock('./runner', () => ({
   AutomationRunner: class {
-    constructor() {
+    constructor(opts: unknown) {
       h.runnerStarts += 1
+      h.runnerOpts.push(opts)
+    }
+    private done: (() => void) | null = null
+    private live = true
+    start() {
+      return new Promise<void>((r) => (this.done = r))
+    }
+    isRunning() {
+      return this.live
+    }
+    control(c: { kind: string }) {
+      h.controls.push(c.kind)
+      if (c.kind === 'stop') {
+        this.live = false
+        this.done?.()
+      }
     }
   }
 }))
@@ -79,7 +108,7 @@ vi.mock('../telemetry/automation/compile', async (importOriginal) => {
   return { ...mod, compileAutomationScript: vi.fn(mod.compileAutomationScript) }
 })
 
-const { registerAutomationIpc } = await import('./index')
+const { registerAutomationIpc, stopAutomationRun } = await import('./index')
 const { compileSessionAutomation } = await import('../telemetry/automation/compileSession')
 const { compileAutomationScript } = await import('../telemetry/automation/compile')
 
@@ -143,9 +172,17 @@ async function storeState() {
 }
 
 beforeEach(async () => {
+  stopAutomationRun()
+  await new Promise((r) => setTimeout(r, 0))
   h.handlers.clear()
   h.runnerStarts = 0
   h.actuatorUses = 0
+  h.runnerOpts = []
+  h.controls = []
+  h.dialogs = []
+  h.dialog = async () => ({ response: 1 })
+  h.axTrusted = true
+  h.ownerOk = true
   h.store = new InMemoryTelemetryStore()
   await h.store.createSession({ sessionId: SID })
   await h.store.appendEvents(SID, events)
@@ -194,5 +231,128 @@ describe('automation:runStart — M5 run contract hold', () => {
       expect(await h.handlers.get(ch)!({}, { value: 'x' })).toMatchObject({ ok: false })
     }
     expect(await h.handlers.get('automation:runStatus')!({})).toEqual({ running: false, runId: null })
+  })
+})
+
+describe('automation:runStart — M12 single-run authorization', () => {
+  const URL_OK = 'https://example.com/report'
+  const anchored = {
+    id: 'addr_1',
+    kind: 'url',
+    template: URL_OK,
+    params: null,
+    identityAccount: null,
+    identityProvider: null,
+    stability: 'high',
+    verify: { urlMatches: URL_OK, elementPresent: { text: 'Report', role: null }, accountIndicator: null },
+    fallback: null,
+    health: null,
+    policy: 'assist',
+    needsReview: null
+  }
+  const ready = (over: Record<string, unknown> = {}) =>
+    ({ ...syntheticWorkflow, addresses: [anchored], readiness: { executable: true, reasons: [] }, ...over }) as unknown as ExtractedWorkflow
+  const op = (o: Record<string, unknown>) => ({ stepOrder: 1, evidenceEventIds: ['e1'], confidence: 0.9, timeoutMs: 5000, label: null, appName: null, appBundleId: null, url: null, urlVariableKey: null, elementRole: null, elementLabel: null, elementPath: null, chord: null, variableKey: null, literalText: null, waitCondition: null, waitValue: null, prompt: null, clickX: null, clickY: null, ...o })
+  const safeOps = [
+    op({ op: 'open_app', appName: 'Safari' }),
+    op({ op: 'open_url', url: URL_OK, appName: 'Safari' }),
+    op({ op: 'wait_for', waitCondition: 'app_frontmost', appName: 'Safari' })
+  ]
+  async function setup(ops: unknown[] = safeOps, workflow: ExtractedWorkflow = ready(), stale = false) {
+    await h.store.saveWorkflow(SID, workflow, 'test-model')
+    await h.store.saveAutomationScript(SID, { ops, warnings: [] } as any, 'test-model', { stale })
+  }
+
+  it('an approved safe read starts once, bound to the pilot ops and exact destinations', async () => {
+    await setup()
+    const r = await runStart({})
+    expect(r).toMatchObject({ ok: true, grant: { singleRun: true } })
+    expect(h.dialogs).toHaveLength(1)
+    expect(h.dialogs[0].detail).toContain(URL_OK)
+    expect(h.runnerOpts[0]).toMatchObject({ mode: 'supervised', allowedOps: ['open_app', 'open_url', 'wait_for'], allowedUrls: [URL_OK] })
+    expect(remoteCalls()).toEqual(ZERO)
+  })
+
+  it('Cancel runs nothing', async () => {
+    await setup()
+    h.dialog = async () => ({ response: 0 })
+    expect(await runStart({})).toMatchObject({ ok: false, errorCode: 'RUN_NOT_APPROVED' })
+    expect(h.runnerStarts).toBe(0)
+  })
+
+  it('approval is for one run: the next start asks again', async () => {
+    await setup()
+    await runStart({})
+    stopAutomationRun(SID)
+    await new Promise((r) => setTimeout(r, 0))
+    await runStart({})
+    expect(h.dialogs).toHaveLength(2)
+    expect(h.runnerStarts).toBe(2)
+  })
+
+  it.each([
+    ['a click', [op({ op: 'activate_element', elementLabel: 'Open' })], ready(), false, 'op_not_allowed:1:activate_element'],
+    ['an unreviewed destination', [op({ op: 'open_url', url: 'https://example.com/other' })], ready(), false, 'destination_unverified:1'],
+    ['a variable destination', [op({ op: 'open_url', urlVariableKey: 'u' })], ready(), false, 'url_not_literal:1'],
+    ['an unknown account', safeOps, ready({ addresses: [{ ...anchored, identityProvider: 'google' }] }), false, 'destination_unverified:1'],
+    ['an unanchored page', safeOps, ready({ addresses: [{ ...anchored, verify: { ...anchored.verify, elementPresent: null } }] }), false, 'destination_unverified:1'],
+    ['a legacy interpretation', safeOps, ready({ readiness: undefined }), false, 'not_ready:unassessed'],
+    ['an open question', safeOps, ready({ readiness: { executable: false, reasons: ['open_questions'] } }), false, 'not_ready:open_questions'],
+    ['a stale script', safeOps, ready(), true, 'script_stale']
+  ])('%s is refused before any dialog or actuator', async (_n, ops, wf, stale, reason) => {
+    await setup(ops as unknown[], wf as ExtractedWorkflow, stale as boolean)
+    const r = await runStart({ approved: true, grant: { id: 'g' }, mode: 'authorized', allowedAddressIds: ['addr_1'] })
+    expect(r).toMatchObject({ ok: false, errorCode: 'RUN_CONTRACT_REQUIRED' })
+    expect(r.reasons).toContain(reason)
+    expect(r.error).toMatch(/Nothing was run/)
+    expect(h.dialogs).toHaveLength(0)
+    expect(h.actuatorUses).toBe(0)
+    expect(h.runnerStarts).toBe(0)
+  })
+
+  it('another owner is refused', async () => {
+    await setup()
+    h.ownerOk = false
+    expect(await runStart({})).toMatchObject({ ok: false, errorCode: 'RUN_CONTRACT_REQUIRED' })
+    expect(h.dialogs).toHaveLength(0)
+  })
+
+  it('without Accessibility trust nothing is prompted or run', async () => {
+    await setup()
+    h.axTrusted = false
+    expect(await runStart({})).toMatchObject({ ok: false, errorCode: 'AUTOMATION_ACCESSIBILITY_DENIED' })
+    expect(h.dialogs).toHaveLength(0)
+    expect(h.runnerStarts).toBe(0)
+  })
+
+  it('an edit while the dialog is open voids the approval', async () => {
+    await setup()
+    h.dialog = async () => {
+      await h.store.markAutomationStale!(SID, true)
+      return { response: 1 }
+    }
+    const r = await runStart({})
+    expect(r).toMatchObject({ ok: false, reasons: ['revision_changed'] })
+    expect(h.runnerStarts).toBe(0)
+  })
+
+  it('a second start while the dialog is open is refused', async () => {
+    await setup()
+    let release: (v: { response: number }) => void = () => {}
+    h.dialog = () => new Promise((r) => (release = r))
+    const first = runStart({})
+    await new Promise((r) => setTimeout(r, 0))
+    expect(await runStart({})).toMatchObject({ errorCode: 'WORKFLOW_ALREADY_RUNNING' })
+    release({ response: 0 })
+    await first
+  })
+
+  it('stopping by session ends only that run', async () => {
+    await setup()
+    await runStart({})
+    stopAutomationRun('tsess_other')
+    expect(h.controls).toEqual([])
+    stopAutomationRun(SID)
+    expect(h.controls).toEqual(['stop'])
   })
 })

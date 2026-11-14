@@ -42,6 +42,7 @@ const h = vi.hoisted(() => {
     appHandlers: new Map<string, Array<(...a: any[]) => void>>(),
     ipc: new Map<string, (...a: any[]) => unknown>(),
     shortcuts: new Map<string, () => void>(),
+    automationStops: 0,
     quit: 0,
     windows: [] as any[],
     permissionChange: null as null | ((prev: unknown, next: unknown) => void),
@@ -194,7 +195,7 @@ vi.mock('../windowTransitions', () => ({
       }
     })
 }))
-vi.mock('../automation', () => ({ registerAutomationIpc: () => {} }))
+vi.mock('../automation', () => ({ registerAutomationIpc: () => {}, stopAutomationRun: () => (h.automationStops += 1) }))
 vi.mock('./index', () => ({
   flushTelemetryOnQuit: async () => {},
   initTelemetry: async () => {},
@@ -220,6 +221,7 @@ async function boot() {
   h.appHandlers.clear()
   h.ipc.clear()
   h.shortcuts.clear()
+  h.automationStops = 0
   h.windows.length = 0
   h.quit = 0
   h.trayRecording.length = 0
@@ -342,6 +344,15 @@ describe('hide, logout, permission and focus hooks', () => {
     barrier.resolve()
     await flush()
     expect(pill().hidden).toBe(1)
+  })
+
+  it('Alt+H and logout stop an automation run', async () => {
+    h.shortcuts.get('Alt+H')!()
+    await flush()
+    expect(h.automationStops).toBe(1)
+    await h.ipc.get('auth:logout')!({})
+    await flush()
+    expect(h.automationStops).toBeGreaterThan(1)
   })
 
   it('Alt+H keeps the indicator visible when a source did not confirm shutdown', async () => {

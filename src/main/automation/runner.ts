@@ -37,6 +37,10 @@ export type AutomationRunnerOptions = {
   addresses?: Array<{ id: string; kind: string; template: string }>
   /** Workflow step intent/authorization by order (for Commit gates, Create hooks). */
   stepMeta?: StepMeta[]
+  /** M12 grant: when set, only these op kinds run; anything else halts before any effect. */
+  allowedOps?: AutomationOp['op'][]
+  /** M12 grant: when set, open_url runs only to one of these exact literal URLs. */
+  allowedUrls?: string[]
 }
 
 type HoldKind = 'question' | 'error' | 'manual' | null
@@ -54,6 +58,8 @@ export class AutomationRunner {
   private readonly mode: RunMode
   private readonly allowedAddressIds: Set<string> | null
   private readonly allowedHosts: Set<string>
+  private readonly allowedOps: Set<AutomationOp['op']> | null
+  private readonly allowedUrls: Set<string> | null
   private readonly intentByOrder: Map<number, IntentVerb>
   private readonly summaryByOrder: Map<number, string>
   private variables: Record<string, string>
@@ -77,6 +83,8 @@ export class AutomationRunner {
     // An empty scope allows nothing; only an omitted scope (pure runner tests) is unchecked.
     this.allowedAddressIds = opts.allowedAddressIds ? new Set(opts.allowedAddressIds) : null
     this.allowedHosts = resolveAllowedHosts(opts.allowedAddressIds, opts.addresses)
+    this.allowedOps = opts.allowedOps ? new Set(opts.allowedOps) : null
+    this.allowedUrls = opts.allowedUrls ? new Set(opts.allowedUrls) : null
     this.intentByOrder = new Map()
     this.summaryByOrder = new Map()
     for (const m of opts.stepMeta ?? []) {
@@ -218,6 +226,15 @@ export class AutomationRunner {
     // question steps) is reported, not run.
     if (this.mode === 'simulated' && op.op !== 'wait_for') {
       return 'simulated'
+    }
+
+    // M12 grant: only approved operation kinds and exact approved destinations (no variable
+    // substitution) reach the actuator.
+    if (
+      (this.allowedOps && !this.allowedOps.has(op.op)) ||
+      (op.op === 'open_url' && this.allowedUrls && !(op.url && this.allowedUrls.has(op.url)))
+    ) {
+      return this.holdForError(op, label, 'This step is outside what was approved for this run.', false, 'out_of_scope')
     }
 
     if (op.op === 'manual') {

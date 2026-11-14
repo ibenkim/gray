@@ -361,6 +361,46 @@ describe('AutomationRunner', () => {
     expect(actuator.calls).toEqual([])
   })
 
+  it.each([
+    ['an op kind outside the grant', baseOp({ op: 'keystroke', chord: 'Cmd+S', label: 'Save' })],
+    ['an unapproved exact URL', baseOp({ op: 'open_url', url: 'https://example.com/report?x=1', label: 'Open' })],
+    ['a variable URL', baseOp({ op: 'open_url', urlVariableKey: 'u', label: 'Open' })]
+  ])('M12 grant: %s halts out_of_scope before any effect', async (_n, op) => {
+    const actuator = new FakeActuator()
+    const events: RunEvent[] = []
+    const runner = new AutomationRunner({
+      runId: 'run_grant',
+      sessionId: 'tsess_1',
+      script: { ops: [op], warnings: [] },
+      actuator,
+      variables: { u: 'https://example.com/report' },
+      allowedOps: ['open_app', 'open_url', 'wait_for'],
+      allowedUrls: ['https://example.com/report'],
+      onEvent: (e) => {
+        events.push(e)
+        if (e.type === 'stepFailed') setTimeout(() => runner.control({ kind: 'stop' }), 1)
+      }
+    })
+    await runner.start()
+    expect(events.find((e) => e.type === 'stepFailed')).toMatchObject({ code: 'out_of_scope' })
+    expect(actuator.calls).toEqual([])
+  })
+
+  it('M12 grant: the approved exact URL opens', async () => {
+    const actuator = new FakeActuator()
+    const runner = new AutomationRunner({
+      runId: 'run_grant_ok',
+      sessionId: 'tsess_1',
+      script: { ops: [baseOp({ op: 'open_url', url: 'https://example.com/report', label: 'Open' })], warnings: [] },
+      actuator,
+      allowedOps: ['open_app', 'open_url', 'wait_for'],
+      allowedUrls: ['https://example.com/report'],
+      onEvent: () => {}
+    })
+    await runner.start()
+    expect(actuator.calls.some((c) => c.includes('https://example.com/report'))).toBe(true)
+  })
+
   it('a skipped step is not reported as done (M5)', async () => {
     const actuator = new FakeActuator()
     const events: RunEvent[] = []

@@ -1,25 +1,149 @@
-import { ipcMain } from 'electron'
+import { BrowserWindow, dialog, ipcMain } from 'electron'
+import { newId } from '../../shared/id'
+import { SessionIdSchema } from '../../shared/telemetry/schema'
+import { getTelemetryStore, requireSessionOwner } from '../telemetry'
 import { runContractRequired } from '../telemetry/errors'
+import { PILOT_OPS, refusalMessage, reviewRun } from './authorization'
+import { JxaActuator } from './JxaActuator'
+import { AutomationRunner } from './runner'
+import type { RunEvent, RunnerControl } from './types'
+
+let activeRunner: AutomationRunner | null = null
+let activeRunId: string | null = null
+let activeSessionId: string | null = null
+/** A start waiting on the approval dialog; a second start is refused meanwhile. */
+let pendingStart = false
+
+function emitRunEvent(event: RunEvent): void {
+  for (const win of BrowserWindow.getAllWindows()) win.webContents.send('run:event', event)
+}
+
+async function loadReview(sessionId: string) {
+  const store = getTelemetryStore()
+  if (!store?.getAutomationScript) return { review: reviewRun(null, null), script: null, workflow: null }
+  const script = await store.getAutomationScript(sessionId)
+  const workflow = (await store.getWorkflow(sessionId))?.workflow ?? null
+  return { review: reviewRun(script, workflow), script, workflow }
+}
+
+/**
+ * M12: a recorded run starts only after main reviews the stored revision against the pilot
+ * (open apps, open anchored pages, wait) and the person approves that exact revision in a main
+ * dialog, for this one run. Payload fields (approved, grant, scope, mode) are never inputs.
+ */
+async function startRun(sessionId: unknown) {
+  const parsed = SessionIdSchema.safeParse(sessionId)
+  if (!parsed.success) return runContractRequired()
+  const sid = parsed.data
+  const store = getTelemetryStore()
+  if (!store?.getAutomationScript) return runContractRequired(sid)
+  if (activeRunner?.isRunning() || pendingStart) {
+    return { ok: false, error: 'A workflow is already running', errorCode: 'WORKFLOW_ALREADY_RUNNING' }
+  }
+  const meta = await store.getSessionMeta(sid)
+  if (!meta || !requireSessionOwner(meta.ownerEmail).ok) return runContractRequired(sid)
+
+  const first = await loadReview(sid)
+  if (!first.review.ok) {
+    const { reasons } = first.review
+    return { ...runContractRequired(sid), error: refusalMessage(reasons), reasons }
+  }
+  // Checked, never prompted: the run screen is not a place to open System Settings.
+  if (!JxaActuator.isAccessibilityTrusted(false)) {
+    return {
+      ok: false,
+      sessionId: sid,
+      error: 'Accessibility permission is required to run workflows. Nothing was run.',
+      errorCode: 'AUTOMATION_ACCESSIBILITY_DENIED'
+    }
+  }
+
+  const { revision, destinations, apps } = first.review
+  pendingStart = true
+  let approved = false
+  try {
+    const opens = [...apps.map((a) => `App: ${a}`), ...destinations.map((d) => `Page: ${d}`)]
+    const { response } = await dialog.showMessageBox({
+      type: 'question',
+      message: 'Run this workflow once?',
+      detail: `Gray will only open these and wait for what they show. It will not click, type or submit anything.\n\n${opens.join('\n') || 'Nothing to open.'}\n\nThis approval covers one run.`,
+      buttons: ['Cancel', 'Run once'],
+      defaultId: 0,
+      cancelId: 0
+    })
+    approved = response === 1
+  } finally {
+    pendingStart = false
+  }
+  if (!approved) {
+    return { ok: false, sessionId: sid, error: 'Not approved. Nothing was run.', errorCode: 'RUN_NOT_APPROVED' }
+  }
+
+  // The approval binds to the revision shown; an edit or stale mark meanwhile voids it.
+  const again = await loadReview(sid)
+  if (!again.review.ok || again.review.revision !== revision || !again.script) {
+    return {
+      ...runContractRequired(sid),
+      error: 'This workflow changed while it was being approved. Nothing was run.',
+      reasons: ['revision_changed']
+    }
+  }
+
+  const runId = newId('run')
+  const runner = new AutomationRunner({
+    runId,
+    sessionId: sid,
+    script: again.script.script,
+    onEvent: emitRunEvent,
+    mode: 'supervised',
+    allowedOps: PILOT_OPS,
+    allowedUrls: again.review.destinations,
+    stepMeta: (again.workflow?.steps ?? []).map((s) => ({
+      order: s.order,
+      intent: s.intent ?? null,
+      authorization: s.authorization ?? null,
+      summary: s.summary ?? null
+    }))
+  })
+  activeRunner = runner
+  activeRunId = runId
+  activeSessionId = sid
+  void runner.start().finally(() => {
+    if (activeRunner !== runner) return
+    activeRunner = null
+    activeRunId = null
+    activeSessionId = null
+  })
+  return { ok: true, runId, opCount: again.script.script.ops.length, sessionId: sid, grant: { runId, revision, singleRun: true } }
+}
 
 export function registerAutomationIpc(): void {
-  // M5 hold: a live run needs a main-owned reviewed run contract (M12/M13). None exists in
-  // this build, so every start is refused before any side effect (sync, recovery, compile,
-  // accessibility prompt, actuator), whatever the payload claims.
-  ipcMain.handle('automation:runStart', (_e, payload?: { sessionId?: string }) =>
-    runContractRequired(payload?.sessionId)
-  )
+  ipcMain.handle('automation:runStart', (_e, payload?: { sessionId?: unknown }) => startRun(payload?.sessionId))
 
-  const noRun = () => ({ ok: false, error: 'No active run' })
-  for (const channel of [
-    'automation:runPause',
-    'automation:runResume',
-    'automation:runStop',
-    'automation:runRetryStep',
-    'automation:runSkipStep',
-    'automation:runTakeOver',
-    'automation:runAnswer'
-  ]) {
-    ipcMain.handle(channel, noRun)
-  }
-  ipcMain.handle('automation:runStatus', () => ({ running: false, runId: null }))
+  const control =
+    (kind: RunnerControl['kind']) =>
+    async (_e: unknown, extra?: { value?: string; variableKey?: string | null }) => {
+      if (!activeRunner) return { ok: false, error: 'No active run' }
+      if (kind === 'answer') {
+        activeRunner.control({ kind: 'answer', value: extra?.value ?? '', variableKey: extra?.variableKey })
+      } else {
+        activeRunner.control({ kind } as RunnerControl)
+      }
+      return { ok: true, runId: activeRunId }
+    }
+  ipcMain.handle('automation:runPause', control('pause'))
+  ipcMain.handle('automation:runResume', control('resume'))
+  ipcMain.handle('automation:runStop', control('stop'))
+  ipcMain.handle('automation:runRetryStep', control('retry'))
+  ipcMain.handle('automation:runSkipStep', control('skip'))
+  ipcMain.handle('automation:runTakeOver', control('takeOver'))
+  ipcMain.handle('automation:runAnswer', control('answer'))
+  ipcMain.handle('automation:runStatus', () => ({ running: !!activeRunner?.isRunning(), runId: activeRunId }))
+}
+
+/** Hide, logout or an edit to the running workflow ends the run (its approval is spent). */
+export function stopAutomationRun(sessionId?: string): void {
+  if (!activeRunner) return
+  if (sessionId && sessionId !== activeSessionId) return
+  activeRunner.control({ kind: 'stop' })
 }

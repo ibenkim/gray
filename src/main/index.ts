@@ -58,7 +58,7 @@ import {
   registerTelemetryIpc,
   stopActiveRecording
 } from './telemetry'
-import { registerAutomationIpc } from './automation'
+import { registerAutomationIpc, stopAutomationRun } from './automation'
 import { appIconDataUrls } from './appIcons'
 
 let pillWindow: BrowserWindow | null = null
@@ -299,6 +299,7 @@ function showPill() {
  * If a source did not confirm shutdown the indicator stays visible (capture unavailable).
  */
 async function hidePill() {
+  stopAutomationRun()
   if (hasActiveRecording()) await stopActiveRecording('hide')
   if (getTelemetryRecorder()?.getRecordingStatus().teardownFailed) return
   transitions.closeDropdown()
@@ -662,6 +663,7 @@ function enterNormalMode(opts?: { openRecordPanel?: boolean }) {
  * Used by Log out — session/team clear; workflows/runs stay on disk.
  */
 function enterOnboardingMode(): void {
+  stopAutomationRun()
   setSession(null)
   setTeam(null)
   setOnboardingComplete(false)
