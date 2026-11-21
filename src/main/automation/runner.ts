@@ -5,6 +5,7 @@ import type {
   RunFailureCode,
   RunMode
 } from '../../shared/telemetry/schema'
+import type { Arrival } from './authorization'
 import { JxaActuator } from './JxaActuator'
 import type {
   Actuator,
@@ -14,9 +15,15 @@ import type {
   RunnerControl,
   StepMeta
 } from './types'
+import { arrivalVerdict, textMatches } from './verification'
 
 /** Auto-retries before holding for user repair. */
 const REPAIR_BUDGET = 2
+/** M13: interval of the bounded arrival / frontmost poll that replaces fixed settle sleeps. */
+const VERIFY_POLL_MS = 250
+
+type Effect = { ok: true } | { ok: false; code: RunFailureCode; message: string }
+const VERIFIED: Effect = { ok: true }
 
 export type AutomationRunnerOptions = {
   runId: string
@@ -41,6 +48,11 @@ export type AutomationRunnerOptions = {
   allowedOps?: AutomationOp['op'][]
   /** M12 grant: when set, open_url runs only to one of these exact literal URLs. */
   allowedUrls?: string[]
+  /**
+   * M13: when set, an opened page counts only once its URL and recorded anchor are seen, and an
+   * opened app only once it is frontmost (bounded polls, no fixed sleeps).
+   */
+  arrivals?: Arrival[]
 }
 
 type HoldKind = 'question' | 'error' | 'manual' | null
@@ -60,6 +72,7 @@ export class AutomationRunner {
   private readonly allowedHosts: Set<string>
   private readonly allowedOps: Set<AutomationOp['op']> | null
   private readonly allowedUrls: Set<string> | null
+  private readonly arrivals: Map<string, Arrival> | null
   private readonly intentByOrder: Map<number, IntentVerb>
   private readonly summaryByOrder: Map<number, string>
   private variables: Record<string, string>
@@ -85,6 +98,7 @@ export class AutomationRunner {
     this.allowedHosts = resolveAllowedHosts(opts.allowedAddressIds, opts.addresses)
     this.allowedOps = opts.allowedOps ? new Set(opts.allowedOps) : null
     this.allowedUrls = opts.allowedUrls ? new Set(opts.allowedUrls) : null
+    this.arrivals = opts.arrivals ? new Map(opts.arrivals.map((a) => [a.url, a])) : null
     this.intentByOrder = new Map()
     this.summaryByOrder = new Map()
     for (const m of opts.stepMeta ?? []) {
@@ -299,7 +313,10 @@ export class AutomationRunner {
       try {
         const result = await this.runWithTimeout(() => this.dispatch(op), timeout)
         if (result.ok) {
-          await this.afterSuccess(op)
+          // An unverified effect is a failure, never retried here: replaying input could repeat it.
+          const effect = await this.verifyEffect(op)
+          if (this.stopped) return 'stopped'
+          if (!effect.ok) return this.holdForError(op, label, effect.message, false, effect.code)
           this.recordResolution(op)
           return 'done'
         }
@@ -321,7 +338,9 @@ export class AutomationRunner {
     return this.holdForError(op, label, lastMessage, false, holdCode)
   }
 
-  private async afterSuccess(op: AutomationOp): Promise<void> {
+  private async verifyEffect(op: AutomationOp): Promise<Effect> {
+    if (this.arrivals && op.op === 'open_url') return this.verifyArrival(op)
+    if (this.arrivals && op.op === 'open_app') return this.verifyFrontmost(op)
     // Let UI settle between sequenced clicks / navigations / typing.
     if (
       op.op === 'click_at' ||
@@ -334,36 +353,91 @@ export class AutomationRunner {
     } else if (op.op === 'open_url' || op.op === 'open_app') {
       await sleep(500)
     }
+    if (op.op === 'type_text' && op.elementLabel) return this.verifyReadback(op)
+    return VERIFIED
+  }
 
-    if (op.op !== 'type_text') return
-    const wantsReadback =
-      /\bfill\b/i.test(op.label ?? '') ||
-      op.elementLabel != null ||
-      op.elementRole != null
-    if (!wantsReadback) return
-
-    const params = {
-      waitCondition: 'element_exists' as const,
-      waitValue: null,
-      appName: op.appName,
-      appBundleId: op.appBundleId,
-      elementRole: op.elementRole,
-      elementLabel: op.elementLabel
+  /** The approved page is open: its URL matches and the recorded anchor shows, before the deadline. */
+  private async verifyArrival(op: AutomationOp): Promise<Effect> {
+    const want = op.url ? this.arrivals?.get(op.url) : undefined
+    if (!want || !this.actuator.arrival) {
+      return { ok: false, code: 'precondition_unmet', message: 'Gray can’t confirm which page opened.' }
     }
-
-    if (this.actuator.readField) {
-      const rb = await this.actuator.readField(params)
-      if (!rb.ok) {
-        // Soft failure — do not fail the step on stub/readback miss.
-        return
+    const deadline = Date.now() + (op.timeoutMs || 15_000)
+    let last: 'unreadable' | 'auth' | 'mismatch' | 'no_anchor' = 'unreadable'
+    do {
+      if (this.stopped) return VERIFIED
+      const r = await this.actuator.arrival({
+        appName: op.appName ?? null,
+        anchorText: want.anchorText,
+        anchorRole: want.anchorRole
+      })
+      if (r.ok) {
+        const verdict = arrivalVerdict(want.url, r.url)
+        if (verdict === 'match' && r.anchorFound) return VERIFIED
+        last = verdict === 'match' ? 'no_anchor' : verdict
+      } else {
+        last = 'unreadable'
       }
-      return
+      await sleep(VERIFY_POLL_MS)
+    } while (Date.now() < deadline)
+    if (last === 'auth') {
+      return { ok: false, code: 'auth_required', message: 'The site asked to sign in instead of opening the page.' }
     }
+    if (last === 'mismatch') {
+      return { ok: false, code: 'navigation_failed', message: 'A different page opened than the one approved.' }
+    }
+    if (last === 'no_anchor') {
+      return { ok: false, code: 'precondition_unmet', message: 'The page opened but didn’t show what was recorded.' }
+    }
+    return { ok: false, code: 'precondition_unmet', message: 'Gray can’t confirm which page opened.' }
+  }
 
-    // Lightweight existence check when no readField.
-    if (op.elementLabel) {
-      await this.actuator.query(params)
+  private async verifyFrontmost(op: AutomationOp): Promise<Effect> {
+    const unmet: Effect = { ok: false, code: 'precondition_unmet', message: 'The app didn’t come to the front.' }
+    if (!op.appName) return unmet
+    const deadline = Date.now() + (op.timeoutMs || 15_000)
+    do {
+      if (this.stopped) return VERIFIED
+      const r = await this.actuator.query({ waitCondition: 'app_frontmost', waitValue: op.appName })
+      if (r.ok) return VERIFIED
+      await sleep(VERIFY_POLL_MS)
+    } while (Date.now() < deadline)
+    return unmet
+  }
+
+  /** The targeted field shows exactly what was typed (normalized); values are never reported. */
+  private async verifyReadback(op: AutomationOp): Promise<Effect> {
+    const expected = this.typedText(op)
+    const rb = this.actuator.readField
+      ? await this.actuator.readField({
+          waitCondition: 'element_exists',
+          waitValue: null,
+          appName: op.appName,
+          appBundleId: op.appBundleId,
+          elementRole: op.elementRole,
+          elementLabel: op.elementLabel
+        })
+      : { ok: false, error: 'readback_unsupported' }
+    if (!rb.ok) {
+      if (rb.error === 'secure_field') {
+        return { ok: false, code: 'precondition_unmet', message: 'This field is protected, so Gray can’t confirm what was entered.' }
+      }
+      if (rb.error === 'target_ambiguous') {
+        return { ok: false, code: 'target_ambiguous', message: 'More than one field matches, so Gray can’t confirm what was entered.' }
+      }
+      return { ok: false, code: 'precondition_unmet', message: 'Gray couldn’t read back what was entered.' }
     }
+    if (expected == null || !textMatches(expected, rb.value)) {
+      return { ok: false, code: 'value_mismatch', message: 'The field doesn’t show what Gray entered.' }
+    }
+    return VERIFIED
+  }
+
+  private typedText(op: AutomationOp): string | undefined {
+    const key = op.variableKey
+    // A supplied variable wins; otherwise fall back to text captured during the recording.
+    return (key ? this.variables[key] : undefined) ?? op.literalText ?? undefined
   }
 
   private recordResolution(op: AutomationOp): void {
@@ -476,10 +550,7 @@ export class AutomationRunner {
         if (!op.chord) return { ok: false, error: 'missing_chord' }
         return this.actuator.keystroke(op.chord)
       case 'type_text': {
-        const key = op.variableKey
-        // A supplied variable wins; otherwise fall back to text captured during
-        // the recording.
-        const text = (key ? this.variables[key] : undefined) ?? op.literalText ?? undefined
+        const text = this.typedText(op)
         if (!text) return { ok: false, error: 'missing_variable' }
         if (this.actuator.typeText) return this.actuator.typeText(text)
         // Last resort only — prefer System Events typing from JxaActuator.typeText.

@@ -98,6 +98,7 @@ async function startRun(sessionId: unknown) {
     mode: 'supervised',
     allowedOps: PILOT_OPS,
     allowedUrls: again.review.destinations,
+    arrivals: again.review.arrivals,
     stepMeta: (again.workflow?.steps ?? []).map((s) => ({
       order: s.order,
       intent: s.intent ?? null,

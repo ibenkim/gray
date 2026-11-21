@@ -18,6 +18,16 @@ export type ActuatorResult = {
   value?: string
   /** Window frame from windowBounds query. */
   bounds?: { x: number; y: number; width: number; height: number }
+  /** Front tab URL from an arrival check (compared, never logged). */
+  url?: string
+  /** Arrival check: the recorded anchor is on the page. */
+  anchorFound?: boolean
+}
+
+export type ArrivalParams = {
+  appName: string | null
+  anchorText: string
+  anchorRole: string | null
 }
 
 export type QueryParams = {
@@ -74,8 +84,10 @@ export interface Actuator {
     appBundleId: string | null,
     windowTitle?: string | null
   ): Promise<ActuatorResult>
-  /** Optional readback — stub may always return ok. */
+  /** Value of the targeted field; secure fields are never read (`secure_field`). */
   readField?(params: QueryParams): Promise<ActuatorResult>
+  /** Front browser tab URL plus whether the recorded anchor is shown. */
+  arrival?(params: ArrivalParams): Promise<ActuatorResult>
 }
 
 export type ResolutionStats = {

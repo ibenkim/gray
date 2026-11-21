@@ -2,7 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'child_process'
 import { createInterface, type Interface as ReadlineInterface } from 'readline'
 import { clipboard, systemPreferences } from 'electron'
 import { JXA_ACTUATOR_SCRIPT } from './jxaActuatorScript'
-import type { Actuator, ActuatorResult, QueryParams } from './types'
+import type { Actuator, ActuatorResult, ArrivalParams, QueryParams } from './types'
 
 type Pending = {
   resolve: (r: ActuatorResult) => void
@@ -182,12 +182,19 @@ export class JxaActuator implements Actuator {
     })
   }
 
-  /**
-   * Readback stub — always succeeds until JXA field-value query lands.
-   * Runner calls this after fill-like type_text ops.
-   */
-  async readField(_params: QueryParams): Promise<ActuatorResult> {
-    return { ok: true }
+  /** The targeted field's AXValue in the app's front window; a secure field is never read. */
+  async readField(params: QueryParams): Promise<ActuatorResult> {
+    return this.send({
+      type: 'readField',
+      appName: params.appName ?? null,
+      appBundleId: params.appBundleId ?? null,
+      elementRole: params.elementRole ?? null,
+      elementLabel: params.elementLabel ?? null
+    })
+  }
+
+  async arrival(params: ArrivalParams): Promise<ActuatorResult> {
+    return this.send({ type: 'arrival', ...params })
   }
 
   async typeText(text: string): Promise<ActuatorResult> {
@@ -258,7 +265,10 @@ export class JxaActuator implements Actuator {
       matched: result.matched,
       matchedLabel: result.matchedLabel,
       matchedRole: result.matchedRole,
-      bounds: validBounds(result.bounds)
+      bounds: validBounds(result.bounds),
+      value: typeof result.value === 'string' ? result.value.slice(0, 10_000) : undefined,
+      url: typeof result.url === 'string' ? result.url.slice(0, 4_000) : undefined,
+      anchorFound: result.anchorFound === true ? true : undefined
     })
   }
 

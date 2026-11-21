@@ -1,6 +1,6 @@
 /**
  * Long-lived JXA actuator: reads JSON command lines from stdin, writes JSON result lines.
- * Commands: activateApp, openUrl, pressElement, keystroke, query, ping, quit.
+ * Commands: activateApp, openUrl, pressElement, keystroke, query, readField, arrival, ping, quit.
  *
  * Replies go through writeLine (NSFileHandle stdout). `console.log` must never be
  * used here: under `osascript -l JavaScript` it writes to stderr, so the host would
@@ -325,6 +325,70 @@ function elementExists(root, role, label, maxDepth) {
   return false;
 }
 
+/* M13: exactly one element whose label equals the recorded one (role too, when given). */
+function findExact(root, role, label, maxDepth) {
+  var want = String(label || '').trim().toLowerCase();
+  if (!want) return { error: 'missing_label' };
+  var found = null;
+  var seen = 0;
+  var queue = [{ el: root, depth: 0 }];
+  while (queue.length && seen < 4000) {
+    var item = queue.shift();
+    var el = item.el;
+    if (!el || item.depth > maxDepth) continue;
+    seen++;
+    var elRole = attr(el, 'AXRole');
+    var l = labelOf(el);
+    var roleOk = !role || (elRole && String(elRole).toLowerCase() === String(role).toLowerCase());
+    if (roleOk && l && String(l).trim().toLowerCase() === want) {
+      if (found) return { error: 'target_ambiguous' };
+      found = el;
+    }
+    try {
+      var kids = el.attributes.byName('AXChildren');
+      var arr = kids ? kids.value() : null;
+      if (arr) for (var i = 0; i < Math.min(arr.length, 120); i++) queue.push({ el: arr[i], depth: item.depth + 1 });
+    } catch (e) {}
+  }
+  return found ? { el: found } : { error: 'element_not_found' };
+}
+
+/* The recorded anchor in the front window: its title, or a visible label or text containing it. */
+function anchorShown(win, role, text) {
+  var want = String(text || '').trim().toLowerCase();
+  if (want.length < 2) return false;
+  try { if (String(win.name() || '').toLowerCase().indexOf(want) !== -1) return true; } catch (eT) {}
+  var seen = 0;
+  var queue = [{ el: win, depth: 0 }];
+  while (queue.length && seen < 4000) {
+    var item = queue.shift();
+    var el = item.el;
+    if (!el || item.depth > 14) continue;
+    seen++;
+    var elRole = attr(el, 'AXRole');
+    var roleOk = !role || (elRole && String(elRole).toLowerCase() === String(role).toLowerCase());
+    var l = labelOf(el) || attr(el, 'AXValue');
+    if (roleOk && l && String(l).toLowerCase().indexOf(want) !== -1) return true;
+    try {
+      var kids = el.attributes.byName('AXChildren');
+      var arr = kids ? kids.value() : null;
+      if (arr) for (var i = 0; i < Math.min(arr.length, 120); i++) queue.push({ el: arr[i], depth: item.depth + 1 });
+    } catch (e) {}
+  }
+  return false;
+}
+
+/* Front tab URL of a scriptable browser; null when the app exposes none. */
+function frontTabUrl(name) {
+  try {
+    var app = Application(name);
+    if (/^Safari/.test(name)) return String(app.windows[0].currentTab.url());
+    return String(app.windows[0].activeTab.url());
+  } catch (e) {
+    return null;
+  }
+}
+
 var KEY_CODES = {
   'return': 36, 'enter': 36, 'tab': 48, 'escape': 53, 'esc': 53,
   'delete': 51, 'backspace': 51, 'space': 49,
@@ -494,6 +558,31 @@ function handle(cmd) {
       } catch (eType) {
         return { id: id, ok: false, error: 'type_failed' };
       }
+    }
+
+    if (type === 'readField') {
+      var rp = findProcess(cmd.appName, cmd.appBundleId);
+      if (!rp) return { id: id, ok: false, error: 'app_not_found' };
+      var rw = pickWindow(rp, null);
+      if (!rw) return { id: id, ok: false, error: 'no_window' };
+      var hit = findExact(rw, cmd.elementRole || null, cmd.elementLabel, 12);
+      if (!hit.el) return { id: id, ok: false, error: hit.error };
+      /* Secure fields are never read, not even to compare. */
+      if (attr(hit.el, 'AXSubrole') === 'AXSecureTextField' || attr(hit.el, 'AXRole') === 'AXSecureTextField') {
+        return { id: id, ok: false, error: 'secure_field' };
+      }
+      var fv = attr(hit.el, 'AXValue');
+      if (fv === null) return { id: id, ok: false, error: 'value_unreadable' };
+      return { id: id, ok: true, value: fv };
+    }
+
+    if (type === 'arrival') {
+      var ap = cmd.appName ? findProcess(cmd.appName, null) : frontProcess();
+      if (!ap) return { id: id, ok: false, error: 'app_not_found' };
+      var aurl = frontTabUrl(String(ap.name()));
+      if (!aurl) return { id: id, ok: false, error: 'url_unreadable' };
+      var aw = pickWindow(ap, null);
+      return { id: id, ok: true, url: aurl, anchorFound: !!aw && anchorShown(aw, cmd.anchorRole || null, cmd.anchorText) };
     }
 
     if (type === 'query') {

@@ -29,7 +29,7 @@ const AUTO_HOSTS = new Set([
 ])
 
 /** Host / path patterns that imply auth / identity — prefer assist. */
-const AUTH_HOST_RE =
+export const AUTH_HOST_RE =
   /^(accounts\.|login\.|auth\.|sso\.|signin\.|id\.|oauth\.)|(^|\.)okta\.com$|(^|\.)auth0\.com$|login\.microsoftonline\.com|github\.com\/login|accounts\.google\.com/i
 
 /** Known path ID slots — segment immediately after the marker becomes a named param. */

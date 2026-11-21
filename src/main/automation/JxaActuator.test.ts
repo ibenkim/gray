@@ -181,3 +181,92 @@ describe('JXA actuator host handler (M9 R3/R4)', () => {
     })
   })
 })
+
+/** M13: the actual host handler over a synthetic AX tree (fields, headings) and browser tabs. */
+type AxEl = { role: string; title?: string; value?: string; subrole?: string; children?: AxEl[] }
+function axHost(opts: { app: string; front?: boolean; window: string; tree: AxEl[]; tabUrl?: string }) {
+  const node = (el: AxEl): unknown => ({
+    attributes: {
+      byName: (n: string) => {
+        const v =
+          n === 'AXRole' ? el.role : n === 'AXTitle' ? el.title : n === 'AXValue' ? el.value : n === 'AXSubrole' ? el.subrole : undefined
+        if (n === 'AXChildren') return { value: () => (el.children ?? []).map(node) }
+        return v === undefined ? null : { value: () => v }
+      }
+    }
+  })
+  const win = { name: () => opts.window, ...(node({ role: 'AXWindow', children: opts.tree }) as object) }
+  const proc = { name: () => opts.app, bundleIdentifier: () => '', frontmost: opts.front ?? true, windows: () => [win] }
+  const se = { applicationProcesses: Object.assign(() => [proc], { whose: () => (opts.front === false ? [] : [proc]) }) }
+  const $: any = new Proxy({}, { get: () => () => ({}) })
+  const prefix = JXA_ACTUATOR_SCRIPT.slice(0, JXA_ACTUATOR_SCRIPT.indexOf('var stdin'))
+  const tab = { url: () => opts.tabUrl }
+  return new Function('$', 'ObjC', 'Application', prefix + '; return handle;')($, { import: () => {} }, (n: string) => {
+    if (n === 'System Events') return se
+    if (n === opts.app && opts.tabUrl) return { windows: [{ activeTab: tab, currentTab: tab }] }
+    throw new Error('no scripting bridge')
+  }) as (cmd: Record<string, unknown>) => Record<string, unknown>
+}
+
+describe('JXA actuator readback and arrival (M13)', () => {
+  const read = (h: ReturnType<typeof axHost>, label: string) =>
+    h({ id: 'r', type: 'readField', appName: 'Forms', appBundleId: null, elementRole: 'AXTextField', elementLabel: label })
+
+  it('reads the exact field’s value, not a near label', () => {
+    const h = axHost({
+      app: 'Forms',
+      window: 'Form',
+      tree: [
+        { role: 'AXTextField', title: 'Name 2', value: 'other' },
+        { role: 'AXGroup', children: [{ role: 'AXTextField', title: 'Name', value: 'Ada  Lovelace' }] }
+      ]
+    })
+    expect(read(h, 'Name')).toMatchObject({ ok: true, value: 'Ada  Lovelace' })
+    expect(read(h, 'Nam')).toMatchObject({ ok: false, error: 'element_not_found' })
+  })
+
+  it('never reads a secure field and refuses an ambiguous one', () => {
+    const secure = axHost({ app: 'Forms', window: 'Form', tree: [{ role: 'AXTextField', subrole: 'AXSecureTextField', title: 'Password', value: 'hunter2' }] })
+    const r = read(secure, 'Password')
+    expect(r).toMatchObject({ ok: false, error: 'secure_field' })
+    expect(JSON.stringify(r)).not.toContain('hunter2')
+    const twice = axHost({ app: 'Forms', window: 'Form', tree: [{ role: 'AXTextField', title: 'Email', value: 'a' }, { role: 'AXTextField', title: 'Email', value: 'b' }] })
+    expect(read(twice, 'Email')).toMatchObject({ ok: false, error: 'target_ambiguous' })
+  })
+
+  const arrive = (h: ReturnType<typeof axHost>, anchorText: string) =>
+    h({ id: 'a', type: 'arrival', appName: 'Google Chrome', anchorText, anchorRole: null })
+
+  it('reports the front tab URL and whether the recorded anchor is shown', () => {
+    const h = axHost({
+      app: 'Google Chrome',
+      window: 'Docs',
+      tabUrl: 'https://docs.google.com/document/d/abc/edit',
+      tree: [{ role: 'AXGroup', children: [{ role: 'AXHeading', children: [{ role: 'AXStaticText', value: 'Quarterly plan' }] }] }]
+    })
+    expect(arrive(h, 'Quarterly plan')).toMatchObject({ ok: true, url: 'https://docs.google.com/document/d/abc/edit', anchorFound: true })
+    expect(arrive(h, 'Weekly report')).toMatchObject({ ok: true, anchorFound: false })
+    // A one-letter anchor is not distinct evidence.
+    expect(arrive(h, 'Q')).toMatchObject({ ok: true, anchorFound: false })
+  })
+
+  it('a browser that exposes no tab URL is unreadable, not arrived', () => {
+    const h = axHost({ app: 'Google Chrome', window: 'Quarterly plan', tree: [] })
+    expect(arrive(h, 'Quarterly plan')).toMatchObject({ ok: false, error: 'url_unreadable' })
+  })
+})
+
+describe.runIf(process.platform === 'darwin')('JxaActuator readback protocol (M13)', () => {
+  it('readField sends the target and carries the value; arrival carries url and anchor', async () => {
+    const sent: Record<string, unknown>[] = []
+    const a = await actuator((cmd) => {
+      sent.push(cmd)
+      return cmd.type === 'readField' ? { ok: true, value: 'Ada' } : { ok: true, url: 'https://x.test/a', anchorFound: true }
+    })
+    expect(await a.readField({ waitCondition: 'element_exists', appName: 'Forms', elementRole: 'AXTextField', elementLabel: 'Name' })).toMatchObject({ ok: true, value: 'Ada' })
+    expect(await a.arrival({ appName: null, anchorText: 'Plan', anchorRole: null })).toMatchObject({ ok: true, url: 'https://x.test/a', anchorFound: true })
+    expect(sent.map((c) => c.type)).toEqual(['readField', 'arrival'])
+    expect(sent[0]).toMatchObject({ appName: 'Forms', elementLabel: 'Name' })
+    a.stop()
+  })
+})

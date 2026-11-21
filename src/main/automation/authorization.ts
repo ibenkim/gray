@@ -19,10 +19,14 @@ export type RunReview =
       /** Hash of exactly what was reviewed; any edit, recompile or stale mark changes it. */
       revision: string
       destinations: string[]
+      /** What each destination must show to count as arrived (M13). */
+      arrivals: Arrival[]
       apps: string[]
       opCount: number
     }
   | { ok: false; reasons: string[] }
+
+export type Arrival = { url: string; anchorText: string; anchorRole: string | null }
 
 /** Canonical identity of a web destination, or null when it is not one we can keep. */
 function destinationKey(url: string): string | null {
@@ -51,15 +55,17 @@ export function reviewRun(
 
   // A destination is runnable only as an address with a recorded arrival anchor and no unknown
   // account requirement; the exact resolved URL is the identity, not its host.
-  const verified = new Set<string>()
+  const verified = new Map<string, { text: string; role: string | null }>()
   for (const a of workflow?.addresses ?? []) {
-    if (a.kind !== 'url' || !a.verify.elementPresent || a.needsReview) continue
+    const anchor = a.verify.elementPresent
+    if (a.kind !== 'url' || !anchor?.text || a.needsReview) continue
     if (a.identityProvider && !a.identityAccount) continue
     const key = destinationKey(resolveAddressTemplate(a.template, a.params))
-    if (key) verified.add(key)
+    if (key && !verified.has(key)) verified.set(key, { text: anchor.text, role: anchor.role ?? null })
   }
 
   const destinations: string[] = []
+  const arrivals: Arrival[] = []
   const apps: string[] = []
   for (const op of stored.script.ops) {
     if (!PILOT_OPS.includes(op.op)) {
@@ -73,18 +79,21 @@ export function reviewRun(
       continue
     }
     const key = destinationKey(op.url)
-    if (!key || !verified.has(key)) {
+    const anchor = key ? verified.get(key) : undefined
+    if (!anchor) {
       reasons.push(`destination_unverified:${op.stepOrder}`)
       continue
     }
-    if (!destinations.includes(op.url)) destinations.push(op.url)
+    if (destinations.includes(op.url)) continue
+    destinations.push(op.url)
+    arrivals.push({ url: op.url, anchorText: anchor.text, anchorRole: anchor.role })
   }
 
   if (reasons.length) return { ok: false, reasons: reasons.slice(0, 40) }
   const revision = createHash('sha256')
     .update(JSON.stringify({ compiledAt: stored.compiledAt, stale: !!stored.stale, ops: stored.script.ops, workflow }))
     .digest('hex')
-  return { ok: true, revision, destinations, apps, opCount: stored.script.ops.length }
+  return { ok: true, revision, destinations, arrivals, apps, opCount: stored.script.ops.length }
 }
 
 /** One plain sentence for the first reason a run was refused. Nothing ran in any case. */

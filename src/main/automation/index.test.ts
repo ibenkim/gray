@@ -269,7 +269,7 @@ describe('automation:runStart — M12 single-run authorization', () => {
     expect(r).toMatchObject({ ok: true, grant: { singleRun: true } })
     expect(h.dialogs).toHaveLength(1)
     expect(h.dialogs[0].detail).toContain(URL_OK)
-    expect(h.runnerOpts[0]).toMatchObject({ mode: 'supervised', allowedOps: ['open_app', 'open_url', 'wait_for'], allowedUrls: [URL_OK] })
+    expect(h.runnerOpts[0]).toMatchObject({ mode: 'supervised', allowedOps: ['open_app', 'open_url', 'wait_for'], allowedUrls: [URL_OK], arrivals: [{ url: URL_OK, anchorText: 'Report', anchorRole: null }] })
     expect(remoteCalls()).toEqual(ZERO)
   })
 
@@ -296,6 +296,7 @@ describe('automation:runStart — M12 single-run authorization', () => {
     ['a variable destination', [op({ op: 'open_url', urlVariableKey: 'u' })], ready(), false, 'url_not_literal:1'],
     ['an unknown account', safeOps, ready({ addresses: [{ ...anchored, identityProvider: 'google' }] }), false, 'destination_unverified:1'],
     ['an unanchored page', safeOps, ready({ addresses: [{ ...anchored, verify: { ...anchored.verify, elementPresent: null } }] }), false, 'destination_unverified:1'],
+    ['an anchor with no text', safeOps, ready({ addresses: [{ ...anchored, verify: { ...anchored.verify, elementPresent: { text: null, role: 'AXButton' } } }] }), false, 'destination_unverified:1'],
     ['a legacy interpretation', safeOps, ready({ readiness: undefined }), false, 'not_ready:unassessed'],
     ['an open question', safeOps, ready({ readiness: { executable: false, reasons: ['open_questions'] } }), false, 'not_ready:open_questions'],
     ['a stale script', safeOps, ready(), true, 'script_stale']

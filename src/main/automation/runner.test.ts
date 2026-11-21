@@ -105,11 +105,17 @@ class FakeActuator implements Actuator {
 
   async query(params: QueryParams): Promise<ActuatorResult> {
     this.calls.push(`query:${params.waitCondition}`)
-    return { ok: true }
+    return { ok: params.waitCondition !== 'app_frontmost' || this.frontmost }
   }
+
+  /** What the field shows on readback; by default exactly what was typed. */
+  fieldValue: string | null = null
+  readError: string | null = null
+  private lastTyped: string | undefined
 
   async typeText(text: string): Promise<ActuatorResult> {
     this.calls.push(`type:${text}`)
+    this.lastTyped = text
     return { ok: true }
   }
 
@@ -120,7 +126,17 @@ class FakeActuator implements Actuator {
 
   async readField(params: QueryParams): Promise<ActuatorResult> {
     this.calls.push(`readField:${params.elementLabel ?? ''}`)
-    return { ok: true }
+    if (this.readError) return { ok: false, error: this.readError }
+    return { ok: true, value: this.fieldValue ?? this.lastTyped }
+  }
+
+  /** Successive arrival observations; the last one repeats. */
+  arrivals: ActuatorResult[] = []
+  frontmost = true
+
+  async arrival(): Promise<ActuatorResult> {
+    this.calls.push('arrival')
+    return (this.arrivals.length > 1 ? this.arrivals.shift() : this.arrivals[0]) ?? { ok: false, error: 'url_unreadable' }
   }
 }
 
@@ -978,5 +994,112 @@ describe('schema round-trip', () => {
     }
     const parsed = StoredAutomationScriptSchema.parse(raw)
     expect(parsed.script.ops[0].op).toBe('open_app')
+  })
+})
+
+describe('M13 verified effects', () => {
+  const URL_A = 'https://docs.google.com/document/d/abc/edit'
+  const arrivals = [{ url: URL_A, anchorText: 'Quarterly plan', anchorRole: null }]
+
+  async function run(ops: AutomationScript['ops'], actuator: FakeActuator, extra: Partial<ConstructorParameters<typeof AutomationRunner>[0]> = {}) {
+    const events: RunEvent[] = []
+    const runner = new AutomationRunner({
+      runId: 'run_m13',
+      sessionId: 'tsess_1',
+      script: { ops, warnings: [] },
+      actuator,
+      onEvent: (e) => {
+        events.push(e)
+        if (e.type === 'stepFailed') runner.control({ kind: 'stop' })
+      },
+      ...extra
+    })
+    await runner.start()
+    return events
+  }
+  const failed = (events: RunEvent[]) => events.find((e) => e.type === 'stepFailed') as Extract<RunEvent, { type: 'stepFailed' }> | undefined
+  const finished = (events: RunEvent[]) => (events.find((e) => e.type === 'finished') as Extract<RunEvent, { type: 'finished' }>).outcome
+  const open = baseOp({ op: 'open_url', url: URL_A, appName: 'Google Chrome', timeoutMs: 400 })
+
+  it('an opened page counts once its URL and anchor are seen (polled, no fixed sleep)', async () => {
+    const a = new FakeActuator()
+    a.arrivals = [
+      { ok: false, error: 'url_unreadable' },
+      { ok: true, url: URL_A, anchorFound: false },
+      { ok: true, url: URL_A, anchorFound: true }
+    ]
+    const t0 = Date.now()
+    const events = await run([{ ...open, timeoutMs: 5000 }], a, { arrivals })
+    expect(finished(events)).toBe('done')
+    expect(a.calls.filter((c) => c === 'arrival')).toHaveLength(3)
+    expect(Date.now() - t0).toBeLessThan(2000)
+  })
+
+  it('a sign-in redirect, a different page or a missing anchor halts with its code', async () => {
+    const cases: Array<[ActuatorResult, string]> = [
+      [{ ok: true, url: 'https://accounts.google.com/signin?continue=x', anchorFound: false }, 'auth_required'],
+      [{ ok: true, url: 'https://docs.google.com/document/d/other/edit', anchorFound: true }, 'navigation_failed'],
+      [{ ok: true, url: URL_A, anchorFound: false }, 'precondition_unmet'],
+      [{ ok: false, error: 'url_unreadable' }, 'precondition_unmet']
+    ]
+    for (const [obs, code] of cases) {
+      const a = new FakeActuator()
+      a.arrivals = [obs]
+      const events = await run([open, baseOp({ op: 'wait_for', waitCondition: 'element_exists', elementLabel: 'x' })], a, { arrivals })
+      expect(failed(events)?.code).toBe(code)
+      expect(failed(events)?.message).not.toContain('accounts.google.com')
+      expect(a.calls.filter((c) => c.startsWith('openUrl'))).toHaveLength(1)
+      expect(a.calls).not.toContain('query:element_exists')
+      expect(finished(events)).toBe('stopped')
+    }
+  })
+
+  it('an open_url without an arrival check, or an actuator that cannot check, is not arrived', async () => {
+    const a = new FakeActuator()
+    a.arrivals = [{ ok: true, url: URL_A, anchorFound: true }]
+    const events = await run([open], a, { arrivals: [] })
+    expect(failed(events)?.code).toBe('precondition_unmet')
+  })
+
+  it('an opened app counts only once it is frontmost', async () => {
+    const a = new FakeActuator()
+    a.frontmost = false
+    const events = await run([baseOp({ op: 'open_app', appName: 'Notes', timeoutMs: 300 })], a, { arrivals })
+    expect(failed(events)?.code).toBe('precondition_unmet')
+    const ok = new FakeActuator()
+    expect(finished(await run([baseOp({ op: 'open_app', appName: 'Notes' })], ok, { arrivals }))).toBe('done')
+  })
+
+  const fill = baseOp({ op: 'type_text', literalText: 'Ada Lovelace', elementLabel: 'Name', elementRole: 'AXTextField', appName: 'Forms' })
+
+  it('typed text that the field reformats or keeps alongside old text halts value_mismatch, typed once', async () => {
+    for (const shown of ['ADA LOVELACE', 'old Ada Lovelace', '']) {
+      const a = new FakeActuator()
+      a.fieldValue = shown
+      const events = await run([fill], a)
+      expect(failed(events)?.code).toBe('value_mismatch')
+      expect(failed(events)?.message).not.toContain('Ada')
+      expect(a.calls.filter((c) => c.startsWith('type:'))).toHaveLength(1)
+    }
+  })
+
+  it('readback failure is a failure: unreadable, secure or ambiguous fields never complete', async () => {
+    for (const [error, code] of [
+      ['element_not_found', 'precondition_unmet'],
+      ['secure_field', 'precondition_unmet'],
+      ['target_ambiguous', 'target_ambiguous']
+    ]) {
+      const a = new FakeActuator()
+      a.readError = error
+      const events = await run([fill], a)
+      expect(failed(events)?.code).toBe(code)
+      expect(finished(events)).toBe('stopped')
+    }
+  })
+
+  it('a field that shows exactly what was typed (whitespace aside) completes', async () => {
+    const a = new FakeActuator()
+    a.fieldValue = ' Ada  Lovelace '
+    expect(finished(await run([fill], a))).toBe('done')
   })
 })
