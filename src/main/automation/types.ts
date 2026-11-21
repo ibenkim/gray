@@ -86,6 +86,8 @@ export interface Actuator {
   ): Promise<ActuatorResult>
   /** Value of the targeted field; secure fields are never read (`secure_field`). */
   readField?(params: QueryParams): Promise<ActuatorResult>
+  /** Abandon pending commands now; late replies are discarded. */
+  cancel?(): void
   /** Front browser tab URL plus whether the recorded anchor is shown. */
   arrival?(params: ArrivalParams): Promise<ActuatorResult>
 }
@@ -116,6 +118,8 @@ export type RunEvent =
       simulated?: boolean
       /** True when the user skipped the op; it did not run. */
       skipped?: boolean
+      /** True when the person did the step by hand after Take Over; Gray verified nothing. */
+      takenOver?: boolean
     }
   | {
       type: 'stepFailed'
@@ -128,6 +132,9 @@ export type RunEvent =
       code?: RunFailureCode
       /** True when the op is `manual` (expected take-over). */
       manual?: boolean
+      /** Automatic attempts made; `exhausted` when the repair budget ran out. `code` stays the root cause. */
+      attempts?: number
+      exhausted?: boolean
     }
   | {
       type: 'question'

@@ -6,7 +6,7 @@ import { describe, expect, it, vi } from 'vitest'
  * M9 — the real JxaActuator over its line protocol with a fake child: replies are written to a
  * fake stdout exactly as the JXA host prints them. No osascript, no Accessibility, no input.
  */
-const h = vi.hoisted(() => ({ reply: (_cmd: Record<string, unknown>) => ({}) as Record<string, unknown> }))
+const h = vi.hoisted(() => ({ reply: (_cmd: Record<string, unknown>) => ({}) as Record<string, unknown> | null }))
 
 vi.mock('electron', () => ({
   clipboard: { writeText: () => {} },
@@ -19,7 +19,9 @@ vi.mock('child_process', () => ({
     stdin.on('data', (chunk: Buffer) => {
       for (const line of chunk.toString().split('\n').filter(Boolean)) {
         const cmd = JSON.parse(line)
-        stdout.write(JSON.stringify({ id: cmd.id, ...h.reply(cmd) }) + '\n')
+        const r = h.reply(cmd)
+        // A null reply models a host that has not acknowledged (yet).
+        if (r) stdout.write(JSON.stringify({ id: cmd.id, ...r }) + '\n')
       }
     })
     return Object.assign(new EventEmitter(), { stdout, stdin, stderr: new PassThrough(), kill: () => {} })
@@ -29,7 +31,7 @@ vi.mock('child_process', () => ({
 const { JxaActuator } = await import('./JxaActuator')
 const { JXA_ACTUATOR_SCRIPT } = await import('./jxaActuatorScript')
 
-async function actuator(reply: (cmd: Record<string, unknown>) => Record<string, unknown>) {
+async function actuator(reply: (cmd: Record<string, unknown>) => Record<string, unknown> | null) {
   h.reply = (cmd) => (cmd.type === 'ping' ? { ok: true } : reply(cmd))
   const a = new JxaActuator()
   await a.start()
@@ -267,6 +269,16 @@ describe.runIf(process.platform === 'darwin')('JxaActuator readback protocol (M1
     expect(await a.arrival({ appName: null, anchorText: 'Plan', anchorRole: null })).toMatchObject({ ok: true, url: 'https://x.test/a', anchorFound: true })
     expect(sent.map((c) => c.type)).toEqual(['readField', 'arrival'])
     expect(sent[0]).toMatchObject({ appName: 'Forms', elementLabel: 'Name' })
+    a.stop()
+  })
+})
+
+describe.runIf(process.platform === 'darwin')('JxaActuator cancellation (M14)', () => {
+  it('cancel settles an unacknowledged command at once as cancelled, never as success', async () => {
+    const a = await actuator(() => null)
+    const pending = a.keystroke('Cmd+V')
+    a.cancel()
+    expect(await pending).toEqual({ ok: false, error: 'cancelled' })
     a.stop()
   })
 })

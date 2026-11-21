@@ -22,6 +22,34 @@ const REPAIR_BUDGET = 2
 /** M13: interval of the bounded arrival / frontmost poll that replaces fixed settle sleeps. */
 const VERIFY_POLL_MS = 250
 
+/**
+ * M14: ops that act on the user's apps. One is retried automatically only when the host proved
+ * it did nothing (NO_EFFECT); a timeout or other unknown outcome halts and asks.
+ */
+const MUTATING_OPS = new Set<AutomationOp['op']>(['open_url', 'activate_element', 'click_at', 'scroll', 'keystroke', 'type_text'])
+const NO_EFFECT = new Set([
+  'element_not_found',
+  'app_not_found',
+  'no_window',
+  'target_ambiguous',
+  'activate_failed',
+  'invalid_url',
+  'missing_url',
+  'missing_label',
+  'missing_point',
+  'missing_chord',
+  'missing_delta',
+  'missing_variable',
+  'missing_condition',
+  'click_details_unknown',
+  'click_unsupported',
+  'scroll_unsupported',
+  'type_unsupported',
+  'actuator_not_started',
+  'write_failed'
+])
+const UNKNOWN_OUTCOME = 'Gray couldn’t confirm whether this step happened. Check before retrying.'
+
 type Effect = { ok: true } | { ok: false; code: RunFailureCode; message: string }
 const VERIFIED: Effect = { ok: true }
 
@@ -82,6 +110,9 @@ export class AutomationRunner {
   private hold: HoldKind = null
   private running = false
   private waitResolve: (() => void) | null = null
+  /** Settles once on stop; every wait and in-flight dispatch races it. */
+  private stopSignal!: Promise<void>
+  private signalStop: () => void = () => {}
   private controlQueue: RunnerControl[] = []
   private resolution: ResolutionStats = { tier1: 0, tier2: 0 }
   /** A step was skipped or not run (simulated), so the run cannot report done. */
@@ -121,6 +152,9 @@ export class AutomationRunner {
     this.opIndex = 0
     this.incomplete = false
     this.resolution = { tier1: 0, tier2: 0 }
+    this.stopSignal = new Promise((resolve) => {
+      this.signalStop = resolve
+    })
     try {
       await this.actuator.start()
     } catch (err) {
@@ -189,6 +223,18 @@ export class AutomationRunner {
           })
           this.incomplete = true
           this.opIndex += 1
+        } else if (outcome === 'takenOver') {
+          // Done by the person, not by Gray: never reported as a verified effect.
+          this.onEvent({
+            type: 'stepDone',
+            runId: this.runId,
+            stepOrder: op.stepOrder,
+            opIndex: this.opIndex,
+            label,
+            takenOver: true
+          })
+          if (op.op !== 'manual') this.incomplete = true
+          this.opIndex += 1
         } else if (outcome === 'skip') {
           this.onEvent({
             type: 'stepDone',
@@ -219,6 +265,7 @@ export class AutomationRunner {
   }
 
   control(cmd: RunnerControl): void {
+    if (cmd.kind === 'stop') this.abort()
     this.controlQueue.push(cmd)
     if (this.waitResolve) {
       const r = this.waitResolve
@@ -231,10 +278,27 @@ export class AutomationRunner {
     return this.running
   }
 
+  /**
+   * Stop takes effect now: waits and the in-flight dispatch are abandoned, and an owned host
+   * process is killed so a command already sent cannot act afterwards (late replies are dropped).
+   */
+  private abort(): void {
+    if (this.stopped || !this.running) return
+    this.stopped = true
+    this.signalStop()
+    if (this.ownsActuator) this.actuator.stop()
+    else this.actuator.cancel?.()
+  }
+
+  /** A pause that ends early on stop. */
+  private wait(ms: number): Promise<void> {
+    return Promise.race([sleep(ms), this.stopSignal])
+  }
+
   private async executeOp(
     op: AutomationOp,
     label: string
-  ): Promise<'done' | 'skip' | 'stopped' | 'retry' | 'simulated'> {
+  ): Promise<'done' | 'skip' | 'stopped' | 'retry' | 'simulated' | 'takenOver'> {
     // Simulated mode dispatches only known read-only queries; anything else (clicks, keys,
     // typing, app launch, navigation — even a URL can create records — and manual or
     // question steps) is reported, not run.
@@ -299,19 +363,29 @@ export class AutomationRunner {
       })
     }
 
-    // Idempotency hook before create-like ops (stub always continues).
-    if (this.looksLikeCreate(op)) {
-      await checkIdempotencyStub(op)
+    // No idempotency check exists yet, so Gray never performs a Create itself.
+    if (MUTATING_OPS.has(op.op) && this.looksLikeCreate(op)) {
+      return this.holdForError(
+        op,
+        label,
+        'Gray can’t yet check whether this was already created, so it won’t create it. Do this step yourself or skip it.',
+        true,
+        'precondition_unmet'
+      )
     }
 
     const timeout = op.timeoutMs || 15_000
+    const mutating = MUTATING_OPS.has(op.op)
     let lastMessage = `Failed: ${op.op}`
     let lastCode: RunFailureCode = 'unexpected_state'
+    let attempts = 0
 
     for (let attempt = 0; attempt <= REPAIR_BUDGET; attempt++) {
       if (this.stopped) return 'stopped'
+      attempts += 1
       try {
         const result = await this.runWithTimeout(() => this.dispatch(op), timeout)
+        if (this.stopped) return 'stopped'
         if (result.ok) {
           // An unverified effect is a failure, never retried here: replaying input could repeat it.
           const effect = await this.verifyEffect(op)
@@ -320,22 +394,27 @@ export class AutomationRunner {
           this.recordResolution(op)
           return 'done'
         }
-        lastMessage = humanError(result.error) || `Failed: ${op.op}`
         lastCode = toFailureCode(result.error)
-        if (!isRepairable(lastCode) || attempt >= REPAIR_BUDGET) break
+        const unknown = mutating && !NO_EFFECT.has(result.error ?? '')
+        lastMessage = unknown ? UNKNOWN_OUTCOME : humanError(result.error) || `Failed: ${op.op}`
+        if (unknown || !isRepairable(lastCode) || attempt >= REPAIR_BUDGET) break
         // Auto-repair: brief pause then retry.
-        await sleep(200)
+        await this.wait(200)
       } catch {
-        lastMessage = 'Step timed out'
+        if (this.stopped) return 'stopped'
         lastCode = 'timeout'
-        if (attempt >= REPAIR_BUDGET) break
-        await sleep(200)
+        // A mutating step that timed out may still have happened: never replay it.
+        lastMessage = mutating ? UNKNOWN_OUTCOME : 'Step timed out'
+        if (mutating || attempt >= REPAIR_BUDGET) break
+        await this.wait(200)
       }
     }
 
-    // Repairable failures that burned the budget → repair_exhausted; else the mapped code.
-    const holdCode: RunFailureCode = isRepairable(lastCode) ? 'repair_exhausted' : lastCode
-    return this.holdForError(op, label, lastMessage, false, holdCode)
+    // The root cause is kept; attempts and exhaustion are reported beside it.
+    return this.holdForError(op, label, lastMessage, false, lastCode, {
+      attempts,
+      exhausted: attempts > REPAIR_BUDGET
+    })
   }
 
   private async verifyEffect(op: AutomationOp): Promise<Effect> {
@@ -349,9 +428,9 @@ export class AutomationRunner {
       op.op === 'keystroke' ||
       op.op === 'type_text'
     ) {
-      await sleep(280)
+      await this.wait(280)
     } else if (op.op === 'open_url' || op.op === 'open_app') {
-      await sleep(500)
+      await this.wait(500)
     }
     if (op.op === 'type_text' && op.elementLabel) return this.verifyReadback(op)
     return VERIFIED
@@ -379,7 +458,7 @@ export class AutomationRunner {
       } else {
         last = 'unreadable'
       }
-      await sleep(VERIFY_POLL_MS)
+      await this.wait(VERIFY_POLL_MS)
     } while (Date.now() < deadline)
     if (last === 'auth') {
       return { ok: false, code: 'auth_required', message: 'The site asked to sign in instead of opening the page.' }
@@ -401,7 +480,7 @@ export class AutomationRunner {
       if (this.stopped) return VERIFIED
       const r = await this.actuator.query({ waitCondition: 'app_frontmost', waitValue: op.appName })
       if (r.ok) return VERIFIED
-      await sleep(VERIFY_POLL_MS)
+      await this.wait(VERIFY_POLL_MS)
     } while (Date.now() < deadline)
     return unmet
   }
@@ -507,7 +586,7 @@ export class AutomationRunner {
         if (pressed.ok) return pressed
         // Fallbacks are for a label that was not found in the verified window. A failed app or
         // window identity (absent, ambiguous, unfocusable) stops before any other input.
-        if (pressed.error !== 'element_not_found') return pressed
+        if (pressed.error !== 'element_not_found' || this.stopped) return pressed
         // Infer fallbacks when a single AX label cannot be found.
         const addressBar = /address|omnibox|search bar|\burl\b/i.test(op.elementLabel)
         if (addressBar) {
@@ -546,12 +625,22 @@ export class AutomationRunner {
           op.scrollDelta
         )
       }
-      case 'keystroke':
+      case 'keystroke': {
         if (!op.chord) return { ok: false, error: 'missing_chord' }
+        // Keys go to the recorded app or nowhere: a failed activation sends nothing.
+        if (op.appName || op.appBundleId) {
+          const activated = await this.activateRecordedApp(op, 80)
+          if (!activated.ok) return activated
+        }
         return this.actuator.keystroke(op.chord)
+      }
       case 'type_text': {
         const text = this.typedText(op)
         if (!text) return { ok: false, error: 'missing_variable' }
+        if (op.appName || op.appBundleId) {
+          const activated = await this.activateRecordedApp(op, 80)
+          if (!activated.ok) return activated
+        }
         if (this.actuator.typeText) return this.actuator.typeText(text)
         // Last resort only — prefer System Events typing from JxaActuator.typeText.
         if (this.actuator.setClipboard) {
@@ -592,7 +681,7 @@ export class AutomationRunner {
         elementLabel: op.elementLabel
       })
       if (r.ok) return { ok: true }
-      await sleep(400)
+      await this.wait(400)
     }
     return { ok: false, error: 'wait_timeout' }
   }
@@ -602,7 +691,9 @@ export class AutomationRunner {
     if (!op.appName && !op.appBundleId) return { ok: false, error: 'app_not_found' }
     const act = await this.actuator.activateApp(op.appName, op.appBundleId)
     if (!act.ok) return { ok: false, error: act.error ?? 'app_not_found' }
-    await sleep(settleMs)
+    await this.wait(settleMs)
+    // Stopped meanwhile: nothing further is dispatched.
+    if (this.stopped) return { ok: false, error: 'cancelled' }
     return { ok: true }
   }
 
@@ -710,8 +801,9 @@ export class AutomationRunner {
     label: string,
     message: string,
     manual: boolean,
-    code: RunFailureCode
-  ): Promise<'done' | 'skip' | 'stopped' | 'retry'> {
+    code: RunFailureCode,
+    tries?: { attempts: number; exhausted: boolean }
+  ): Promise<'done' | 'skip' | 'stopped' | 'retry' | 'takenOver'> {
     this.hold = manual ? 'manual' : 'error'
     this.onEvent({
       type: 'stepFailed',
@@ -721,7 +813,8 @@ export class AutomationRunner {
       label,
       message,
       code,
-      manual
+      manual,
+      ...tries
     })
 
     while ((this.hold === 'error' || this.hold === 'manual') && !this.stopped) {
@@ -746,7 +839,7 @@ export class AutomationRunner {
         // automated op does not race ahead while they are still working.
         this.hold = null
         this.paused = true
-        return 'done'
+        return 'takenOver'
       }
       if (cmd.kind === 'pause') this.paused = true
       if (cmd.kind === 'resume') this.paused = false
@@ -782,7 +875,8 @@ export class AutomationRunner {
         fn(),
         new Promise<T>((_, reject) => {
           timer = setTimeout(() => reject(new Error('timeout')), ms)
-        })
+        }),
+        this.stopSignal.then(() => Promise.reject(new Error('cancelled')))
       ])
     } finally {
       if (timer) clearTimeout(timer)
@@ -831,11 +925,6 @@ function resolveAllowedHosts(
     }
   }
   return hosts
-}
-
-/** Stub idempotency check — always continues. Structure hook for real checks later. */
-async function checkIdempotencyStub(_op: AutomationOp): Promise<{ ok: true }> {
-  return { ok: true }
 }
 
 function isRepairable(code: RunFailureCode): boolean {

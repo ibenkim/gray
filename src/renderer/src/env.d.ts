@@ -87,6 +87,7 @@ type AutomationRunEvent =
       label: string
       simulated?: boolean
       skipped?: boolean
+      takenOver?: boolean
     }
   | {
       type: 'stepFailed'
@@ -97,6 +98,8 @@ type AutomationRunEvent =
       message: string
       code?: string
       manual?: boolean
+      attempts?: number
+      exhausted?: boolean
     }
   | {
       type: 'question'

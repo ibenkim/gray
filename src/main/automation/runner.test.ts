@@ -212,7 +212,7 @@ describe('AutomationRunner', () => {
     })
   })
 
-  it('auto-repairs up to 2 times before holding with repair_exhausted', async () => {
+  it('auto-repairs a not-found target up to 2 times, then holds with the root cause', async () => {
     const actuator = new FakeActuator()
     actuator.failNext = 'press'
     const events: RunEvent[] = []
@@ -237,7 +237,7 @@ describe('AutomationRunner', () => {
       onEvent: (e) => {
         events.push(e)
         if (e.type === 'stepFailed') {
-          expect(e.code).toBe('repair_exhausted')
+          expect(e).toMatchObject({ code: 'target_not_found', attempts: 3, exhausted: true })
           actuator.failNext = null
           setTimeout(() => runner.control({ kind: 'retry' }), 5)
         }

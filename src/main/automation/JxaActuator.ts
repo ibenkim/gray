@@ -68,6 +68,10 @@ export class JxaActuator implements Actuator {
     }
   }
 
+  cancel(): void {
+    this.failAll('cancelled')
+  }
+
   stop(): void {
     this.failAll('actuator_stopped')
     try {

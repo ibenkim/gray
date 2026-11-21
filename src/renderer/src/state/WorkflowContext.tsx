@@ -963,9 +963,11 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
         if (event.type === 'stepDone') {
           const target = byOrder(event.stepOrder)
           if (target) {
-            target.status = 'done'
+            // A skipped step did not run, and a taken-over one was done by the person, not Gray.
+            target.status = event.skipped ? 'skipped' : 'done'
             target.error = undefined
-            if (event.label) target.doneLabel = event.label
+            if (event.takenOver) target.doneLabel = 'Done by you'
+            else if (event.label) target.doneLabel = event.label
           }
           return next
         }
