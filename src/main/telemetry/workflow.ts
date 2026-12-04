@@ -31,6 +31,7 @@ import { sanitizeModelString } from './modelSanitize'
 import {
   MODEL_INPUT_CHAR_BUDGET,
   prepareWorkflowModelInput,
+  type CompactModelAction,
   type CompactWorkflowModelInput,
   type PreparedWorkflowModelInput
 } from './modelInput'
@@ -600,16 +601,25 @@ function finalizeParsedWorkflow(
   }
   // Membership before anything else: no placeholder, no coercion, no dropped citations.
   validateAliasEvidence(rawSteps, prepared.evidenceMap)
-  // M11: a row strategy needs recorded list context in the step's own evidence; a row index
-  // alone does not show "first empty" or "matching" row.
-  const listEvidence = new Set(prepared.body.acts.filter((r) => r.lc).flatMap((r) => r.ids))
+  // M11: a row strategy needs list context in the step's own evidence that shows that strategy.
+  // first_empty_row: the row, the row count and that every row above it is filled (and it is in
+  // the list). match_row: the row and the column it was matched in. A row index alone shows neither.
+  const shows = (strategy: unknown, lc: CompactModelAction['lc']): boolean => {
+    if (!lc) return false
+    if (strategy === 'first_empty_row') {
+      return lc.row != null && lc.of != null && lc.filled != null && lc.filled === lc.row && lc.row < lc.of
+    }
+    return strategy === 'match_row' && lc.row != null && !!lc.col
+  }
+  const lcById = new Map<string, CompactModelAction['lc']>()
+  for (const r of prepared.body.acts) for (const id of r.ids) if (r.lc) lcById.set(id, r.lc)
   const unsupportedPositions: number[] = []
   const sanitizedSteps = rawSteps
     .map((s, idx) => {
       let position = s.position && typeof s.position === 'object' ? (s.position as Record<string, unknown>) : null
       if (
         (position?.strategy === 'first_empty_row' || position?.strategy === 'match_row') &&
-        !(s.evidenceEventIds as string[]).some((id) => listEvidence.has(id))
+        !(s.evidenceEventIds as string[]).some((id) => shows(position!.strategy, lcById.get(id)))
       ) {
         unsupportedPositions.push(idx)
         position = null

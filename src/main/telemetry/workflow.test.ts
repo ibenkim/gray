@@ -842,6 +842,29 @@ describe('M11-A branch evidence and execution readiness', () => {
     expect(w.steps[0].position?.strategy).toBe('first_empty_row')
     expect(w.readiness?.reasons ?? []).not.toContain('position_unsupported:step_1')
   })
+
+  /** M11-B review R1: list context must show the claimed strategy, not merely exist. */
+  const listed = (listContext: Record<string, unknown>): PolishedSession => ({
+    ...polished,
+    actions: polished.actions.map((a) => (a.order === 2 ? { ...a, listContext } : a))
+  })
+  it.each([
+    ['a row index alone', 'first_empty_row', { rowIndex: 3 }],
+    ['rows above not all filled', 'first_empty_row', { rowIndex: 3, siblingCount: 9, precedingNonEmpty: 1 }],
+    ['no row count', 'first_empty_row', { rowIndex: 3, precedingNonEmpty: 3 }],
+    ['a row index alone', 'match_row', { rowIndex: 3 }],
+    ['a column without a row', 'match_row', { columnHeader: 'Amount' }]
+  ])('%s does not support %s: dropped, asked, not executable', async (_n, strategy, lc) => {
+    const w = await run(output({ steps: [rowStep(strategy)] }), listed(lc))
+    expect(w.steps[0].position).toBeNull()
+    expect(w.readiness?.reasons).toContain('position_unsupported:step_1')
+    expect(w.readiness?.executable).toBe(false)
+  })
+
+  it('match_row is kept with the row and the column it was matched in', async () => {
+    const w = await run(output({ steps: [rowStep('match_row')] }), listed({ rowIndex: 3, columnHeader: 'Amount' }))
+    expect(w.steps[0].position?.strategy).toBe('match_row')
+  })
 })
 
 describe('M11-B address anchors and accounts', () => {
