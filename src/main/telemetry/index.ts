@@ -1548,10 +1548,13 @@ export function registerTelemetryIpc(): void {
         const builtFrom = workflowDigest(gate.workflow)
         // Owner, approval and workflow are asked again right before sending and before saving.
         const authorize = async () => {
-          const now = await s.getSessionMeta(sessionId).catch(() => null)
-          if (!now || !requireSessionOwner(now.ownerEmail).ok) return false
           const again = await compileGate(s, sessionId, config.openaiModel)
-          return again.ok && again.review.digest === gate.review.digest && workflowDigest(again.workflow) === builtFrom
+          if (!again.ok || again.review.digest !== gate.review.digest || workflowDigest(again.workflow) !== builtFrom) {
+            return false
+          }
+          const now = await s.getSessionMeta(sessionId).catch(() => null)
+          // Last, with no await after it: the live signed-in owner decides (logout is not locked).
+          return !!now && requireSessionOwner(now.ownerEmail).ok
         }
         const polished = await polishSession(s, sessionId)
         const automation = await compileAutomationScript(s, config, gate.review, gate.workflow, polished, { authorize })

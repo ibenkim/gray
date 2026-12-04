@@ -1014,6 +1014,49 @@ describe('M15 compile authority through dispatch and publication', () => {
     expect(h.bodies).toHaveLength(1)
   })
 
+  /** Holds the store's Nth workflow read during this compile (the gate is read 1; send 2; save 3). */
+  function holdWorkflowRead(store: { getWorkflow: (id: string) => Promise<unknown> }, nth: number) {
+    const release = deferred()
+    const reached = deferred()
+    const original = store.getWorkflow.bind(store)
+    let calls = 0
+    store.getWorkflow = async (id: string) => {
+      calls += 1
+      if (calls === nth) {
+        reached.resolve()
+        await release.promise
+      }
+      return original(id)
+    }
+    return { reached: reached.promise, release: () => release.resolve() }
+  }
+
+  it('re-review R1: sign-out during the send check sends nothing', async () => {
+    const { store, sid } = await interpreted()
+    const hold = holdWorkflowRead(store as never, 2)
+    h.respond.push(async () => compileOutput())
+    const run = invoke('automation:compile', sid)
+    await hold.reached
+    h.session = null
+    hold.release()
+    expect(await run).toMatchObject({ ok: false, errorCode: 'COMPILE_NOT_AUTHORIZED' })
+    expect(h.bodies).toHaveLength(0)
+    expect(await store.getAutomationScript(sid)).toBeNull()
+  })
+
+  it('re-review R1: sign-out during the save check keeps nothing', async () => {
+    const { store, sid } = await interpreted()
+    const hold = holdWorkflowRead(store as never, 3)
+    h.respond.push(async () => compileOutput())
+    const run = invoke('automation:compile', sid)
+    await hold.reached
+    h.session = null
+    hold.release()
+    expect(await run).toMatchObject({ ok: false, errorCode: 'COMPILE_SUPERSEDED' })
+    expect(h.bodies).toHaveLength(1)
+    expect(await store.getAutomationScript(sid)).toBeNull()
+  })
+
   it('R2: sign-out while the request is in flight keeps nothing', async () => {
     const { store, sid } = await interpreted()
     const response = deferred<unknown>()
