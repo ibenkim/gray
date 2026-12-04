@@ -341,6 +341,54 @@ describe('automation:runStart — M12 single-run authorization', () => {
     await first
   })
 
+  /** Holds the approval dialog open until `approve` is called. */
+  function heldDialog() {
+    let release: (v: { response: number }) => void = () => {}
+    h.dialog = () => new Promise((r) => (release = r))
+    return { approve: () => release({ response: 1 }) }
+  }
+  const tick = () => new Promise((r) => setTimeout(r, 0))
+
+  it('review R1: sign-out while the dialog is open voids the approval; no runner starts', async () => {
+    await setup()
+    const d = heldDialog()
+    const run = runStart({})
+    await tick()
+    h.ownerOk = false
+    stopAutomationRun()
+    d.approve()
+    expect(await run).toMatchObject({ ok: false, errorCode: 'RUN_NOT_APPROVED' })
+    expect(h.runnerStarts).toBe(0)
+  })
+
+  it('review R1: hide (stop) while the dialog is open voids it too; another session’s stop does not', async () => {
+    await setup()
+    let d = heldDialog()
+    let run = runStart({})
+    await tick()
+    stopAutomationRun()
+    d.approve()
+    expect(await run).toMatchObject({ ok: false, errorCode: 'RUN_NOT_APPROVED' })
+    expect(h.runnerStarts).toBe(0)
+
+    d = heldDialog()
+    run = runStart({})
+    await tick()
+    stopAutomationRun('tsess_other')
+    d.approve()
+    expect(await run).toMatchObject({ ok: true })
+    expect(h.runnerStarts).toBe(1)
+  })
+
+  it('review R2: two starts in the same turn create at most one runner', async () => {
+    await setup()
+    const results = await Promise.all([runStart({}), runStart({})])
+    expect(results.filter((r) => r.ok)).toHaveLength(1)
+    expect(results.filter((r) => r.errorCode === 'WORKFLOW_ALREADY_RUNNING')).toHaveLength(1)
+    expect(h.dialogs).toHaveLength(1)
+    expect(h.runnerStarts).toBe(1)
+  })
+
   it('stopping by session ends only that run', async () => {
     await setup()
     await runStart({})

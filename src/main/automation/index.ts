@@ -11,8 +11,13 @@ import type { RunEvent, RunnerControl } from './types'
 let activeRunner: AutomationRunner | null = null
 let activeRunId: string | null = null
 let activeSessionId: string | null = null
-/** A start waiting on the approval dialog; a second start is refused meanwhile. */
-let pendingStart = false
+/**
+ * The session of a start in progress (reserved before its first await, until it starts a runner
+ * or refuses); a second start is refused meanwhile. Stop/hide/logout bump the generation, which
+ * voids a pending start even after its dialog was approved.
+ */
+let pendingStart: string | null = null
+let startGeneration = 0
 
 function emitRunEvent(event: RunEvent): void {
   for (const win of BrowserWindow.getAllWindows()) win.webContents.send('run:event', event)
@@ -35,11 +40,22 @@ async function startRun(sessionId: unknown) {
   const parsed = SessionIdSchema.safeParse(sessionId)
   if (!parsed.success) return runContractRequired()
   const sid = parsed.data
-  const store = getTelemetryStore()
-  if (!store?.getAutomationScript) return runContractRequired(sid)
   if (activeRunner?.isRunning() || pendingStart) {
     return { ok: false, error: 'A workflow is already running', errorCode: 'WORKFLOW_ALREADY_RUNNING' }
   }
+  // Reserved synchronously: a simultaneous second start sees it before any await.
+  pendingStart = sid
+  const generation = startGeneration
+  try {
+    return await reviewApproveAndStart(sid, generation)
+  } finally {
+    pendingStart = null
+  }
+}
+
+async function reviewApproveAndStart(sid: string, generation: number) {
+  const store = getTelemetryStore()
+  if (!store?.getAutomationScript) return runContractRequired(sid)
   const meta = await store.getSessionMeta(sid)
   if (!meta || !requireSessionOwner(meta.ownerEmail).ok) return runContractRequired(sid)
 
@@ -59,22 +75,16 @@ async function startRun(sessionId: unknown) {
   }
 
   const { revision, destinations, apps } = first.review
-  pendingStart = true
-  let approved = false
-  try {
-    const opens = [...apps.map((a) => `App: ${a}`), ...destinations.map((d) => `Page: ${d}`)]
-    const { response } = await dialog.showMessageBox({
-      type: 'question',
-      message: 'Run this workflow once?',
-      detail: `Gray will only open these and wait for what they show. It will not click, type or submit anything.\n\n${opens.join('\n') || 'Nothing to open.'}\n\nThis approval covers one run.`,
-      buttons: ['Cancel', 'Run once'],
-      defaultId: 0,
-      cancelId: 0
-    })
-    approved = response === 1
-  } finally {
-    pendingStart = false
-  }
+  const opens = [...apps.map((a) => `App: ${a}`), ...destinations.map((d) => `Page: ${d}`)]
+  const { response } = await dialog.showMessageBox({
+    type: 'question',
+    message: 'Run this workflow once?',
+    detail: `Gray will only open these and wait for what they show. It will not click, type or submit anything.\n\n${opens.join('\n') || 'Nothing to open.'}\n\nThis approval covers one run.`,
+    buttons: ['Cancel', 'Run once'],
+    defaultId: 0,
+    cancelId: 0
+  })
+  const approved = response === 1
   if (!approved) {
     return { ok: false, sessionId: sid, error: 'Not approved. Nothing was run.', errorCode: 'RUN_NOT_APPROVED' }
   }
@@ -89,6 +99,13 @@ async function startRun(sessionId: unknown) {
     }
   }
 
+  // Stop, hide or logout while approving voids it; the owner must still be the signed-in account.
+  const now = await store.getSessionMeta(sid)
+  if (generation !== startGeneration || !now || !requireSessionOwner(now.ownerEmail).ok) {
+    return { ok: false, sessionId: sid, error: 'This run was cancelled before it started. Nothing was run.', errorCode: 'RUN_NOT_APPROVED' }
+  }
+
+  // No await from here until the runner is tracked.
   const runId = newId('run')
   const runner = new AutomationRunner({
     runId,
@@ -144,6 +161,7 @@ export function registerAutomationIpc(): void {
 
 /** Hide, logout or an edit to the running workflow ends the run (its approval is spent). */
 export function stopAutomationRun(sessionId?: string): void {
+  if (pendingStart && (!sessionId || sessionId === pendingStart)) startGeneration += 1
   if (!activeRunner) return
   if (sessionId && sessionId !== activeSessionId) return
   activeRunner.control({ kind: 'stop' })
