@@ -353,7 +353,7 @@ function findExact(root, role, label, maxDepth) {
   return found ? { el: found } : { error: 'element_not_found' };
 }
 
-/* The recorded anchor in the front window: its title, or a visible label or text containing it. */
+/* The recorded anchor in the front window: its title, or a shown, enabled label or text containing it (secure fields never read). */
 function anchorShown(win, role, text) {
   var want = String(text || '').trim().toLowerCase();
   if (want.length < 2) return false;
@@ -366,9 +366,13 @@ function anchorShown(win, role, text) {
     if (!el || item.depth > 14) continue;
     seen++;
     var elRole = attr(el, 'AXRole');
+    /* Secure fields are skipped before any value is read; hidden content is not on screen. */
+    if (elRole === 'AXSecureTextField' || attr(el, 'AXSubrole') === 'AXSecureTextField') continue;
+    if (attr(el, 'AXHidden') === 'true' || attr(el, 'AXVisible') === 'false') continue;
     var roleOk = !role || (elRole && String(elRole).toLowerCase() === String(role).toLowerCase());
     var l = labelOf(el) || attr(el, 'AXValue');
-    if (roleOk && l && String(l).toLowerCase().indexOf(want) !== -1) return true;
+    /* A disabled anchor is not a page that is ready. */
+    if (roleOk && l && String(l).toLowerCase().indexOf(want) !== -1 && attr(el, 'AXEnabled') !== 'false') return true;
     try {
       var kids = el.attributes.byName('AXChildren');
       var arr = kids ? kids.value() : null;

@@ -185,13 +185,17 @@ describe('JXA actuator host handler (M9 R3/R4)', () => {
 })
 
 /** M13: the actual host handler over a synthetic AX tree (fields, headings) and browser tabs. */
-type AxEl = { role: string; title?: string; value?: string; subrole?: string; children?: AxEl[] }
+type AxEl = { role: string; title?: string; value?: string; subrole?: string; visible?: boolean; enabled?: boolean; children?: AxEl[] }
+/** AXValue reads of secure fields across the host handler (must stay 0). */
+const secure = { reads: 0 }
 function axHost(opts: { app: string; front?: boolean; window: string; tree: AxEl[]; tabUrl?: string }) {
   const node = (el: AxEl): unknown => ({
     attributes: {
       byName: (n: string) => {
+        if (n === 'AXValue' && el.subrole === 'AXSecureTextField') secure.reads++
         const v =
-          n === 'AXRole' ? el.role : n === 'AXTitle' ? el.title : n === 'AXValue' ? el.value : n === 'AXSubrole' ? el.subrole : undefined
+          n === 'AXRole' ? el.role : n === 'AXTitle' ? el.title : n === 'AXValue' ? el.value : n === 'AXSubrole' ? el.subrole
+            : n === 'AXVisible' ? el.visible : n === 'AXEnabled' ? el.enabled : undefined
         if (n === 'AXChildren') return { value: () => (el.children ?? []).map(node) }
         return v === undefined ? null : { value: () => v }
       }
@@ -250,6 +254,33 @@ describe('JXA actuator readback and arrival (M13)', () => {
     expect(arrive(h, 'Weekly report')).toMatchObject({ ok: true, anchorFound: false })
     // A one-letter anchor is not distinct evidence.
     expect(arrive(h, 'Q')).toMatchObject({ ok: true, anchorFound: false })
+  })
+
+  it('arrival never reads a secure field, whatever anchor role is asked for (review R1)', () => {
+    for (const role of [null, 'AXHeading']) {
+      secure.reads = 0
+      const h = axHost({
+        app: 'Google Chrome',
+        window: 'Sign in',
+        tabUrl: 'https://x.test/a',
+        tree: [{ role: 'AXTextField', subrole: 'AXSecureTextField', value: 'Synthetic plan' }]
+      })
+      const r = h({ id: 'a', type: 'arrival', appName: 'Google Chrome', anchorText: 'Synthetic plan', anchorRole: role })
+      expect(r).toMatchObject({ ok: true, anchorFound: false })
+      expect(secure.reads).toBe(0)
+    }
+  })
+
+  it('a hidden or disabled anchor is not arrival; a shown one is (review R2)', () => {
+    const shown = (el: Partial<AxEl>) =>
+      arrive(axHost({ app: 'Google Chrome', window: 'Browser', tabUrl: 'https://x.test/a', tree: [{ role: 'AXHeading', title: 'Quarterly plan', ...el }] }), 'Quarterly plan')
+    expect(shown({ visible: false })).toMatchObject({ anchorFound: false })
+    expect(shown({ enabled: false })).toMatchObject({ anchorFound: false })
+    // Inside a hidden container counts as hidden too.
+    expect(
+      arrive(axHost({ app: 'Google Chrome', window: 'Browser', tabUrl: 'https://x.test/a', tree: [{ role: 'AXGroup', visible: false, children: [{ role: 'AXHeading', title: 'Quarterly plan' }] }] }), 'Quarterly plan')
+    ).toMatchObject({ anchorFound: false })
+    expect(shown({ visible: true, enabled: true })).toMatchObject({ anchorFound: true })
   })
 
   it('a browser that exposes no tab URL is unreadable, not arrived', () => {
