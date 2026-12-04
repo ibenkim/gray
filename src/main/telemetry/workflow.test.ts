@@ -861,9 +861,32 @@ describe('M11-A branch evidence and execution readiness', () => {
     expect(w.readiness?.executable).toBe(false)
   })
 
-  it('match_row is kept with the row and the column it was matched in', async () => {
-    const w = await run(output({ steps: [rowStep('match_row')] }), listed({ rowIndex: 3, columnHeader: 'Amount' }))
-    expect(w.steps[0].position?.strategy).toBe('match_row')
+  /** Re-review: match_row needs the predicate itself — recorded column and evidenced value. */
+  const matchStep = (column: string | null, matchValue: string | null) =>
+    step({ category: 'data_entry', intent: 'Fill', position: { strategy: 'match_row', column, matchValue } })
+  const typedInRow: PolishedSession = {
+    ...polished,
+    actions: polished.actions.map((a) =>
+      a.order === 2
+        ? { ...a, category: 'input', typedText: 'Synthetic customer', listContext: { rowIndex: 3, columnHeader: 'Customer' } }
+        : a
+    )
+  }
+  it.each([
+    ['a location without any predicate', null, null, listed({ rowIndex: 3, columnHeader: 'Amount' })],
+    ['an invented column and value', 'Customer', 'Synthetic customer', listed({ rowIndex: 3, columnHeader: 'Amount' })],
+    ['the recorded column with an invented value', 'Customer', 'Other customer', typedInRow],
+    ['another column with the typed value', 'Amount', 'Synthetic customer', typedInRow]
+  ])('match_row with %s is dropped and not executable', async (_n, column, value, session) => {
+    const w = await run(output({ steps: [matchStep(column, value)] }), session)
+    expect(w.steps[0].position).toBeNull()
+    expect(w.readiness?.reasons).toContain('position_unsupported:step_1')
+    expect(w.readiness?.executable).toBe(false)
+  })
+
+  it('match_row is kept when the recorded column and the typed value in that act are the predicate', async () => {
+    const w = await run(output({ steps: [matchStep('Customer', 'Synthetic customer')] }), typedInRow)
+    expect(w.steps[0].position).toMatchObject({ strategy: 'match_row', column: 'Customer', matchValue: 'Synthetic customer' })
   })
 })
 

@@ -601,25 +601,33 @@ function finalizeParsedWorkflow(
   }
   // Membership before anything else: no placeholder, no coercion, no dropped citations.
   validateAliasEvidence(rawSteps, prepared.evidenceMap)
-  // M11: a row strategy needs list context in the step's own evidence that shows that strategy.
-  // first_empty_row: the row, the row count and that every row above it is filled (and it is in
-  // the list). match_row: the row and the column it was matched in. A row index alone shows neither.
-  const shows = (strategy: unknown, lc: CompactModelAction['lc']): boolean => {
+  // M11: a row strategy needs evidence in the step's own acts that shows that strategy.
+  // first_empty_row: the row, the row count and every row above it filled (and it is in the list).
+  // match_row: the predicate itself — the matched column is the recorded column, and the value is
+  // a declared variable or text the person typed in that act. A recorded location alone shows neither.
+  const norm = (v: unknown) => (typeof v === 'string' ? v.trim().toLowerCase() : '')
+  const varKeys = new Set((prepared.body.vars ?? []).map((v) => v.k))
+  const shows = (position: Record<string, unknown>, act: CompactModelAction | undefined): boolean => {
+    const lc = act?.lc
     if (!lc) return false
-    if (strategy === 'first_empty_row') {
+    if (position.strategy === 'first_empty_row') {
       return lc.row != null && lc.of != null && lc.filled != null && lc.filled === lc.row && lc.row < lc.of
     }
-    return strategy === 'match_row' && lc.row != null && !!lc.col
+    if (position.strategy !== 'match_row' || lc.row == null || !lc.col) return false
+    if (norm(position.column) !== norm(lc.col)) return false
+    const value = norm(position.matchValue)
+    const variable = /^\{\{\s*([\w.-]+)\s*\}\}$/.exec(String(position.matchValue ?? '').trim())
+    return !!value && ((!!variable && varKeys.has(variable[1])) || (!!act.tx && norm(act.tx) === value))
   }
-  const lcById = new Map<string, CompactModelAction['lc']>()
-  for (const r of prepared.body.acts) for (const id of r.ids) if (r.lc) lcById.set(id, r.lc)
+  const actById = new Map<string, CompactModelAction>()
+  for (const r of prepared.body.acts) for (const id of r.ids) actById.set(id, r)
   const unsupportedPositions: number[] = []
   const sanitizedSteps = rawSteps
     .map((s, idx) => {
       let position = s.position && typeof s.position === 'object' ? (s.position as Record<string, unknown>) : null
       if (
         (position?.strategy === 'first_empty_row' || position?.strategy === 'match_row') &&
-        !(s.evidenceEventIds as string[]).some((id) => shows(position!.strategy, lcById.get(id)))
+        !(s.evidenceEventIds as string[]).some((id) => shows(position!, actById.get(id)))
       ) {
         unsupportedPositions.push(idx)
         position = null
