@@ -10,7 +10,6 @@ import {
   type StoredWorkflowResult,
   type TelemetrySessionMeta
 } from '../../shared/telemetry/schema'
-import { compileAutomationScript, type CompileAutomationDeps } from './automation/compile'
 import type { TelemetryConfig } from './config'
 import {
   TelemetryProcessingError,
@@ -19,7 +18,7 @@ import {
 } from './errors'
 import { polishSession } from './polish'
 import type { TelemetryStore } from './store/TelemetryStore'
-import { toPreparedInput, type PreparedReview } from './uploadReview'
+import { toPreparedInput, workflowDigest, type PreparedReview } from './uploadReview'
 import {
   assertEvidenceIds,
   defaultClient,
@@ -52,7 +51,7 @@ export type ProcessWorkflowResult =
     }
 
 /**
- * Polish (if needed) + OpenAI summarization + non-fatal automation compile.
+ * Polish (if needed) + OpenAI summarization. Never compiles: compile needs an approved review (M15).
  * Idempotent for complete sessions. Preserves polished data when AI fails.
  */
 export async function processSessionWorkflow(
@@ -62,8 +61,6 @@ export async function processSessionWorkflow(
   opts: {
     skipPolishIfPresent?: boolean
     deps?: ExtractWorkflowDeps
-    compileDeps?: CompileAutomationDeps
-    skipCompile?: boolean
   } = {}
 ): Promise<ProcessWorkflowResult> {
   if (inFlight.has(sessionId)) {
@@ -163,24 +160,9 @@ export async function processSessionWorkflow(
         processingErrorCode: null
       })
 
-      let automation: StoredAutomationScript | null = null
-      if (!opts.skipCompile) {
-        try {
-          automation = await compileAutomationScript(
-            store,
-            config,
-            sessionId,
-            stored.workflow,
-            polished,
-            opts.compileDeps
-          )
-        } catch (compileErr) {
-          logProcessingFailure('automation-compile', compileErr)
-          automation = store.getAutomationScript
-            ? await store.getAutomationScript(sessionId)
-            : null
-        }
-      }
+      const automation: StoredAutomationScript | null = store.getAutomationScript
+        ? await store.getAutomationScript(sessionId)
+        : null
 
       return {
         ok: true,
@@ -344,7 +326,8 @@ export async function processApprovedSession(
         reviewDigest: review.digest,
         attemptId: attempt.attemptId,
         partial,
-        receipts: receipts.slice(-6)
+        receipts: receipts.slice(-6),
+        workflowDigest: workflowDigest(workflow)
       }
     })
   let stored: StoredWorkflowResult

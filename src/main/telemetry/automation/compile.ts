@@ -17,6 +17,7 @@ import type { TelemetryConfig } from '../config'
 import { TelemetryProcessingError, mapToProcessingError } from '../errors'
 import type { TelemetryStore } from '../store/TelemetryStore'
 import { logTokenUsage, usageFromResponse, type OpenAIResponsesClient } from '../workflow'
+import { compileRequestBody, type PreparedReview } from '../uploadReview'
 import { AUTOMATION_COMPILE_INSTRUCTIONS } from './automationPrompt'
 import {
   allowedLiteralsFromPolished,
@@ -31,12 +32,11 @@ import { isActionableAxTarget } from '../axTarget'
 
 export type CompileAutomationDeps = {
   createClient?: (apiKey: string) => OpenAIResponsesClient
-  /** In-memory clipboard plaintext from the just-finished recording (hash → text). */
-  clipboardByHash?: Map<string, string> | Record<string, string>
 }
 
 function defaultClient(apiKey: string): OpenAIResponsesClient {
-  const client = new OpenAI({ apiKey })
+  // One request per approved compile; nothing is resent behind the person's back.
+  const client = new OpenAI({ apiKey, maxRetries: 0 })
   return {
     responses: {
       parse: (body: unknown) =>
@@ -113,8 +113,7 @@ function toManual(op: AutomationOp, reason: string): AutomationOp {
 export function validateAndGroundScript(
   script: AutomationScript,
   workflow: ExtractedWorkflow,
-  polished: PolishedSession,
-  clipboardByHash?: Map<string, string> | Record<string, string>
+  polished: PolishedSession
 ): AutomationScript {
   const stepOrders = new Set(workflow.steps.map((s) => s.order))
   const varKeys = new Set((workflow.variables ?? []).map((v) => v.key))
@@ -122,12 +121,6 @@ export function validateAndGroundScript(
   const knownEvents = new Set(polished.actions.flatMap((a) => a.sourceEventIds))
   const warnings = [...script.warnings]
   const allowedLiterals = allowedLiteralsFromPolished(polished)
-  const clipMap = toClipboardMap(clipboardByHash)
-
-  // Clipboard plaintext captured in-session may be replayed via set_clipboard.
-  for (const text of clipMap.values()) {
-    if (text.trim() && !looksLikeShellNoise(text)) allowedLiterals.add(text.trim())
-  }
   // Editor / extracted step text is authoritative when the user edits a step — but step text
   // quoting uncertain typing is that same guess, so it is not allowed unless also captured exactly.
   const uncertain = new Set(
@@ -210,9 +203,8 @@ export function validateAndGroundScript(
       }
 
       if (!hasVariable && !literal) {
-        const fromClip = clipboardTextFromEvidence(op.evidenceEventIds, byEvent, clipMap)
-        const fromTyped = pickLiteralFromEvidence(op.evidenceEventIds, byEvent)
-        const recovered = fromClip ?? fromTyped
+        // Raw clipboard contents are never kept or replayed; only exact typed text grounds it.
+        const recovered = pickLiteralFromEvidence(op.evidenceEventIds, byEvent)
         if (recovered && !looksLikeShellNoise(recovered)) {
           op = { ...op, literalText: recovered, variableKey: null }
         } else {
@@ -301,7 +293,7 @@ export function validateAndGroundScript(
   const hoisted = hoistCreateSheetBeforeMisplacedWaits(ordered, warnings)
   // Invariant over the final ops, after every inference/injection pass.
   const finalOps = groundPointIdentity(
-    enforceLiteralProvenance(hoisted, polished, byEvent, clipMap, warnings),
+    enforceLiteralProvenance(hoisted, polished, byEvent, warnings),
     polished,
     byEvent
   )
@@ -1688,7 +1680,7 @@ function isWeakOrAppNameLabel(label: string | null | undefined, appName?: string
 
 /**
  * Final invariant: a replayed literal must be an observed, authoritative value — exact typed
- * text, captured clipboard text, a results-page search query or an observed title rename.
+ * text, a results-page search query or an observed title rename.
  * Generated workflow prose is not evidence. A value equal only after normalization (case,
  * whitespace, line breaks) is replaced by the authoritative bytes; anything else needs the
  * user to confirm it.
@@ -1697,7 +1689,6 @@ export function enforceLiteralProvenance(
   ops: AutomationOp[],
   polished: PolishedSession,
   byEvent: Map<string, PolishedAction>,
-  clipMap: Map<string, string>,
   warnings: string[]
 ): AutomationOp[] {
   const authoritative = new Set<string>()
@@ -1707,7 +1698,6 @@ export function enforceLiteralProvenance(
     const q = searchQueryFromTitle(a.documentTitle)
     if (q) authoritative.add(q)
   }
-  for (const text of clipMap.values()) if (text.trim()) authoritative.add(text.trim())
   const renamed = renameNameFromPolishedTitleChange(polished)
   if (renamed) authoritative.add(renamed)
 
@@ -1910,29 +1900,6 @@ export function injectScrollOpsFromEvidence(
   return orders.flatMap((order) => byStep.get(order) ?? [])
 }
 
-function toClipboardMap(
-  raw?: Map<string, string> | Record<string, string>
-): Map<string, string> {
-  if (!raw) return new Map()
-  if (raw instanceof Map) return raw
-  return new Map(Object.entries(raw))
-}
-
-function clipboardTextFromEvidence(
-  evidenceIds: string[],
-  byEvent: Map<string, PolishedAction>,
-  clipMap: Map<string, string>
-): string | null {
-  for (const id of evidenceIds) {
-    const a = byEvent.get(id)
-    const hash = a?.clipboard?.contentHash
-    if (!hash) continue
-    const text = clipMap.get(hash)?.trim()
-    if (text) return text
-  }
-  return null
-}
-
 /**
  * Successive address-bar / same-field edits: keep only the final type_text.
  * Prefer a later literal that is not a prefix of an earlier scrap.
@@ -2130,112 +2097,15 @@ function addressOpenOps(seed: AutomationOp, addr: Address, warnings: string[]): 
   return [seed]
 }
 
-function prepareCompileInput(
-  workflow: ExtractedWorkflow,
-  polished: PolishedSession,
-  variables: WorkflowVariable[],
-  clipboardByHash?: Map<string, string> | Record<string, string>
-): unknown {
-  const clipMap = toClipboardMap(clipboardByHash)
-  return {
-    workflow: {
-      title: workflow.title,
-      addresses: workflow.addresses ?? null,
-      steps: workflow.steps.map((s) => ({
-        order: s.order,
-        id: s.id ?? null,
-        action: s.action,
-        category: s.category,
-        appName: s.appName,
-        evidenceEventIds: s.evidenceEventIds,
-        confidence: s.confidence,
-        intent: s.intent ?? null,
-        summary: s.summary ?? null,
-        requires: s.requires ?? null,
-        position: s.position ?? null,
-        effect: s.effect ?? null,
-        params: s.params ?? null,
-        authorization: s.authorization ?? null,
-        objective: s.objective ?? null,
-        actionType: s.actionType ?? null,
-        targetRole: s.targetRole ?? null,
-        targetLabel: s.targetLabel ?? null,
-        inputKind: s.inputKind ?? null,
-        inputVariableKey: s.inputVariableKey ?? null,
-        inputLiteral: s.inputLiteral ?? null,
-        preconditions: s.preconditions ?? null,
-        expectedChange: s.expectedChange ?? null,
-        completionCheck: s.completionCheck ?? null,
-        dependsOnSteps: s.dependsOnSteps ?? null,
-        retryHint: s.retryHint ?? null,
-        needsClarification: s.needsClarification ?? null
-      }))
-    },
-    actions: polished.actions.map((a) => {
-      const searchQuery = searchQueryFromTitle(a.documentTitle)
-      const clipText =
-        a.clipboard?.contentHash && clipMap.has(a.clipboard.contentHash)
-          ? clipMap.get(a.clipboard.contentHash)!.slice(0, 500)
-          : null
-      return {
-        order: a.order,
-        text: a.text,
-        category: a.category,
-        sourceEventIds: a.sourceEventIds,
-        appName: a.appName ?? null,
-        documentTitle: a.documentTitle ?? null,
-        searchQuery,
-        elementLabel: a.elementLabel ?? null,
-        elementRole: a.elementRole ?? null,
-        // Only replayable text is offered to the compiler; uncertain typing stays out.
-        typedText: exactTypedText(a),
-        inputKind: a.inputKind ?? null,
-        targetResolution: a.targetResolution ?? null,
-        waitedMs: a.waitedMs ?? null,
-        screenBeforeId: a.screenBeforeId ?? null,
-        screenAfterId: a.screenAfterId ?? null,
-        semanticOp: a.semanticOp ?? null,
-        clickX: a.clickX ?? null,
-        clickY: a.clickY ?? null,
-        clickWindowX: a.clickWindowX ?? null,
-        clickWindowY: a.clickWindowY ?? null,
-        windowWidth: a.windowWidth ?? null,
-        windowHeight: a.windowHeight ?? null,
-        clickButton: a.clickButton ?? null,
-        clickCount: a.clickCount ?? null,
-        clickModifiers: a.clickModifiers ?? null,
-        scrollAxis: a.scrollAxis ?? null,
-        scrollDelta: a.scrollDelta ?? null,
-        l1Op: a.l1Op ?? null,
-        clipboard: a.clipboard
-          ? {
-              contentType: a.clipboard.contentType,
-              urlHost: a.clipboard.urlHost ?? null,
-              urlPath: a.clipboard.urlPath ?? null,
-              /** Present only in-memory for this compile call — replay via set_clipboard. */
-              text: clipText
-            }
-          : null,
-        inferred: a.inferred ?? null,
-        verified: a.verified ?? null
-      }
-    }),
-    variables: (variables.length ? variables : workflow.variables ?? []).map((v) => ({
-      key: v.key,
-      label: v.label,
-      kind: v.kind,
-      exampleSanitized: v.exampleSanitized
-    }))
-  }
-}
-
 /**
- * Second LLM pass: compile ExtractedWorkflow + polished actions into AutomationScript.
+ * M15: compile from the approved review only. The request is the approved payload unchanged
+ * plus the interpretation that payload produced (aliases for evidence), so nothing reaches the
+ * provider that the person did not approve; local evidence is used afterwards for grounding.
  */
 export async function compileAutomationScript(
   store: TelemetryStore,
   config: TelemetryConfig,
-  sessionId: string,
+  review: PreparedReview,
   workflow: ExtractedWorkflow,
   polished: PolishedSession,
   deps: CompileAutomationDeps = {}
@@ -2246,35 +2116,21 @@ export async function compileAutomationScript(
   if (!store.saveAutomationScript || !store.getAutomationScript) {
     throw new TelemetryProcessingError('AUTOMATION_COMPILE_FAILED')
   }
+  const request = compileRequestBody(review, workflow)
+  if (!request) throw new TelemetryProcessingError('OPENAI_UNKNOWN_EVIDENCE')
 
-  const variables =
-    (store.getVariables ? (await store.getVariables(sessionId))?.variables : undefined) ??
-    workflow.variables ??
-    []
-
-  const createClient = deps.createClient ?? defaultClient
-  const client = createClient(config.openaiApiKey)
-  const model = config.openaiModel
-
+  const client = (deps.createClient ?? defaultClient)(config.openaiApiKey)
   let response: {
     output_parsed: unknown
     usage?: { input_tokens?: number; output_tokens?: number }
   }
   try {
     response = await client.responses.parse({
-      model,
+      model: review.model,
       store: false,
       input: [
-        {
-          role: 'system',
-          content: AUTOMATION_COMPILE_INSTRUCTIONS
-        },
-        {
-          role: 'user',
-          content: JSON.stringify(
-            prepareCompileInput(workflow, polished, variables, deps.clipboardByHash)
-          )
-        }
+        { role: 'system', content: AUTOMATION_COMPILE_INSTRUCTIONS },
+        { role: 'user', content: JSON.stringify(request) }
       ],
       text: {
         format: zodTextFormat(AutomationScriptSchema, 'automation_script')
@@ -2287,21 +2143,20 @@ export async function compileAutomationScript(
   const usage = usageFromResponse(response)
   logTokenUsage('automation_compile', usage)
 
-  const parsed = response.output_parsed
-  if (!parsed) {
-    throw new TelemetryProcessingError('OPENAI_INVALID_OUTPUT')
-  }
-
-  const validated = AutomationScriptSchema.safeParse(parsed)
+  const validated = AutomationScriptSchema.safeParse(response.output_parsed)
   if (!validated.success) {
     throw new TelemetryProcessingError('OPENAI_INVALID_OUTPUT')
   }
+  // Every cited alias must be approved evidence; map back to local event ids.
+  const evidence = new Map(review.evidenceMap)
+  const ops = validated.data.ops.map((op) => ({
+    ...op,
+    evidenceEventIds: op.evidenceEventIds.map((id) => evidence.get(id) ?? '')
+  }))
+  if (ops.some((op) => op.evidenceEventIds.some((id) => !id))) {
+    throw new TelemetryProcessingError('OPENAI_UNKNOWN_EVIDENCE')
+  }
 
-  const grounded = validateAndGroundScript(
-    validated.data,
-    workflow,
-    polished,
-    deps.clipboardByHash
-  )
-  return store.saveAutomationScript(sessionId, grounded, model, { stale: false, usage })
+  const grounded = validateAndGroundScript({ ...validated.data, ops }, workflow, polished)
+  return store.saveAutomationScript(review.sessionId, grounded, review.model, { stale: false, usage })
 }

@@ -263,7 +263,7 @@ describe('approval validation', () => {
   })
 
   it('pins the prompt version into the reviewed identity', () => {
-    expect(PROMPT_VERSION).toMatch(/^c\d+-e\d+-w\d+-[a-f0-9]{8}$/)
+    expect(PROMPT_VERSION).toMatch(/^c\d+-e\d+-w\d+-a\d+-[a-f0-9]{8}$/)
   })
 })
 
@@ -534,7 +534,7 @@ describe('evidence contract (M1-HF2)', () => {
     const store = await savedFixture()
     const r = await prepareReview(store, SID, 'test-model')
     if (!r.ok) throw new Error('prepare failed')
-    expect(PROMPT_VERSION.startsWith('c2-e4-w11-')).toBe(true)
+    expect(PROMPT_VERSION.startsWith('c2-e4-w11-a10-')).toBe(true)
     const { reviewDigest } = await import('./uploadReview')
     const { digest: _d, revision, preparedAt, ...content } = r.review
     const older = { ...content, promptVersion: 'c1-e1-w8-00000000' }
@@ -545,5 +545,107 @@ describe('evidence contract (M1-HF2)', () => {
       code: 'REVIEW_STALE'
     })
     expect(h.bodies).toHaveLength(0)
+  })
+})
+
+describe('M15 compile under the upload approval', () => {
+  const attempt = { attemptId: 'att_fixture_c', workflowId: 'wf_fixture_c' }
+  const NULLS = {
+    confidence: 0.9, timeoutMs: 10000, label: 'Open', appName: 'FixtureBrowser', appBundleId: null, url: null,
+    urlVariableKey: null, elementRole: null, elementLabel: null, elementPath: null, chord: null, variableKey: null,
+    literalText: null, waitCondition: null, waitValue: null, prompt: null, clickX: null, clickY: null
+  }
+  const script = (evidence: string[]) => ok({ ops: [{ ...NULLS, op: 'open_app', stepOrder: 1, evidenceEventIds: evidence }], warnings: [] }, 'resp_compile')
+
+  /** Approved and interpreted exactly as the IPC flow records it. */
+  async function interpreted() {
+    const store = await savedFixture()
+    const r = await prepareReview(store, SID, 'test-model')
+    if (!r.ok) throw new Error('prepare failed')
+    const review = r.review
+    const approval = {
+      revision: review.revision, digest: review.digest, principal: 'local-profile', approvedAt: new Date().toISOString(),
+      purpose: review.purpose, provider: review.provider, model: review.model, promptVersion: review.promptVersion,
+      policyVersion: review.policyVersion, legacyUnverified: review.legacyUnverified
+    }
+    await store.updateDelivery(SID, (d) => ({
+      ...d!,
+      review: { state: 'approved', revision: review.revision, digest: review.digest, approval },
+      interpretation: { state: 'sending', ...attempt, digest: review.digest }
+    }))
+    h.respond.push(ok(classifyOutput(), 'resp_classify'), ok(classifyOutput(), 'resp_extract'))
+    await processApprovedSession(store, config, review, attempt)
+    await store.updateDelivery(SID, (d) => ({ ...d!, interpretation: { ...d!.interpretation, state: 'complete' } }))
+    h.bodies.length = 0
+    h.ctorOptions.length = 0
+    return { store, review, approval }
+  }
+
+  async function compile(store: FileTelemetryStore) {
+    const { compileGate } = await import('./uploadReview')
+    const { compileAutomationScript } = await import('./automation/compile')
+    const { polishSession } = await import('./polish')
+    const gate = await compileGate(store, SID, 'test-model')
+    if (!gate.ok) return gate
+    await compileAutomationScript(store, config, gate.review, gate.workflow, await polishSession(store, SID))
+    return gate
+  }
+
+  it('sends one request: the approved payload unchanged plus the interpretation, aliases only', async () => {
+    const { store, review } = await interpreted()
+    h.respond.push(script(['e0']))
+    expect(await compile(store)).toMatchObject({ ok: true })
+
+    expect(h.ctorOptions).toEqual([expect.objectContaining({ maxRetries: 0 })])
+    expect(h.bodies).toHaveLength(1)
+    expect(h.bodies[0]).toMatchObject({ model: 'test-model', store: false })
+    const sent = JSON.parse(h.bodies[0].input[1].content)
+    expect(Object.keys(sent).sort()).toEqual(['p', 'wf'])
+    expect(sent.p).toEqual(review.body)
+    expect(sent.wf.steps[0].evidenceEventIds).toEqual(['e0'])
+    expect(allOutbound()).not.toContain('tevt_')
+    for (const c of CANARIES) expect(allOutbound()).not.toContain(c)
+    // Saved ops cite canonical approved events.
+    const saved = await store.getAutomationScript(SID)
+    expect(saved?.script.ops[0].evidenceEventIds[0]).toMatch(/^tevt_rv_/)
+  })
+
+  it('an edited interpretation, an older-policy approval or changed evidence sends nothing', async () => {
+    const edited = await interpreted()
+    const stored = (await edited.store.getWorkflow(SID))!
+    await edited.store.saveWorkflow(SID, { ...stored.workflow, title: 'Renamed by the person' }, stored.model, {
+      provenance: stored.provenance
+    })
+    expect(await compile(edited.store)).toEqual({ ok: false, code: 'COMPILE_EDITED' })
+
+    const older = await interpreted()
+    await older.store.updateDelivery(SID, (d) => ({
+      ...d!,
+      review: { ...d!.review, approval: { ...older.approval, policyVersion: 'm8a-secure-1' } }
+    }))
+    expect(await compile(older.store)).toEqual({ ok: false, code: 'COMPILE_APPROVAL_REQUIRED' })
+
+    const changed = await interpreted()
+    await changed.store.appendEvents(SID, [evt(7, { type: 'click', data: { appName: 'FixtureBrowser', elementLabel: 'Later' } })])
+    expect(await compile(changed.store)).toEqual({ ok: false, code: 'COMPILE_APPROVAL_REQUIRED' })
+
+    expect(h.bodies).toHaveLength(0)
+    expect(h.ctorOptions).toHaveLength(0)
+  })
+
+  it('a compile result citing unapproved evidence is refused and nothing is saved', async () => {
+    const { store } = await interpreted()
+    h.respond.push(script(['e99']))
+    await expect(compile(store)).rejects.toMatchObject({ code: 'OPENAI_UNKNOWN_EVIDENCE' })
+    expect(await store.getAutomationScript(SID)).toBeNull()
+  })
+
+  it('the review discloses the compile request and no longer calls it held', async () => {
+    const store = await savedFixture()
+    const r = await prepareReview(store, SID, 'test-model')
+    if (!r.ok) throw new Error('prepare failed')
+    const preview = reviewPreview(r.review)
+    expect(preview.stages).toMatch(/Build run steps, one compile request sends this same payload/)
+    expect(preview.exclusions.join(' ')).not.toMatch(/stays held/)
   })
 })

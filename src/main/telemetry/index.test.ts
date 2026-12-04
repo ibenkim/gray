@@ -148,11 +148,6 @@ vi.mock('./processSession', async (importOriginal) => {
   return { ...mod, processSessionWorkflow: vi.fn(mod.processSessionWorkflow) }
 })
 
-vi.mock('./automation/compileSession', async (importOriginal) => {
-  const mod = await importOriginal<typeof import('./automation/compileSession')>()
-  return { ...mod, compileSessionAutomation: vi.fn(mod.compileSessionAutomation) }
-})
-
 vi.mock('./automation/compile', async (importOriginal) => {
   const mod = await importOriginal<typeof import('./automation/compile')>()
   return { ...mod, compileAutomationScript: vi.fn(mod.compileAutomationScript) }
@@ -161,7 +156,6 @@ vi.mock('./automation/compile', async (importOriginal) => {
 const { initTelemetry, registerTelemetryIpc, getNarrationRecorder } = await import('./index')
 const { polishSession } = await import('./polish')
 const { processSessionWorkflow } = await import('./processSession')
-const { compileSessionAutomation } = await import('./automation/compileSession')
 const { compileAutomationScript } = await import('./automation/compile')
 
 const SID = 'tsess_m1_synthetic'
@@ -240,7 +234,6 @@ const ownerSender = {}
 function remoteCalls() {
   return {
     processSessionWorkflow: vi.mocked(processSessionWorkflow).mock.calls.length,
-    compileSessionAutomation: vi.mocked(compileSessionAutomation).mock.calls.length,
     compileAutomationScript: vi.mocked(compileAutomationScript).mock.calls.length,
     transcriptionTransport: h.transcribe.mock.calls.length,
     responsesTransport: h.parse.mock.calls.length
@@ -249,7 +242,6 @@ function remoteCalls() {
 
 const ZERO = {
   processSessionWorkflow: 0,
-  compileSessionAutomation: 0,
   compileAutomationScript: 0,
   transcriptionTransport: 0,
   responsesTransport: 0
@@ -381,12 +373,13 @@ describe('explicit processing routes are held for upload review', () => {
     expect(await h.store.getSessionMeta(SID)).toEqual(before)
   })
 
-  it('automation:compile returns UPLOAD_REVIEW_REQUIRED without a network path', async () => {
+  it('automation:compile without a current approval sends nothing (M15 gate)', async () => {
     await seedProcessedSession()
 
     const result = await invoke('automation:compile', SID)
 
-    expect(result).toMatchObject({ ok: false, sessionId: SID, errorCode: 'UPLOAD_REVIEW_REQUIRED' })
+    expect(result).toMatchObject({ ok: false, sessionId: SID, errorCode: 'COMPILE_APPROVAL_REQUIRED' })
+    expect(result.error).toMatch(/Nothing was sent/)
     expect(remoteCalls()).toEqual(ZERO)
     expect(await h.store.getAutomationScript(SID)).toBeNull()
   })

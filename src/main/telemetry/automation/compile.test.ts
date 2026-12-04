@@ -7,6 +7,7 @@ import {
   type PolishedSession
 } from '../../../shared/telemetry/schema'
 import { InMemoryTelemetryStore } from '../store/InMemoryTelemetryStore'
+import type { PreparedReview } from '../uploadReview'
 import {
   applyEditorIntentToOps,
   collapseRedundantBrowserNav,
@@ -1374,7 +1375,7 @@ describe('validateAndGroundScript', () => {
     expect(script.ops[3]).toMatchObject({ op: 'click_at', clickX: null, clickY: null, windowTitle: null, clickButton: null })
   })
 
-  it('fills set_clipboard literalText from in-memory clipboard map', () => {
+  it('never replays raw clipboard contents: an ungrounded set_clipboard asks the person (M15)', () => {
     const clipPolished: PolishedSession = {
       ...polished,
       actions: [
@@ -1435,11 +1436,10 @@ describe('validateAndGroundScript', () => {
         warnings: []
       },
       clipWorkflow,
-      clipPolished,
-      new Map([['abc123', 'hello world']])
+      clipPolished
     )
-    expect(script.ops[0]?.op).toBe('set_clipboard')
-    expect(script.ops[0]?.literalText).toBe('hello world')
+    expect(script.ops[0]?.op).toBe('manual')
+    expect(script.ops[0]?.literalText ?? null).toBeNull()
   })
 
   it('keeps grounded activate_element ops', () => {
@@ -1625,7 +1625,7 @@ describe('compileAutomationScript', () => {
         isDev: true,
         isPackaged: false
       },
-      'tsess_auto',
+      reviewFor('tsess_auto', ['tevt_nav', 'tevt_click']),
       workflow,
       polished,
       { createClient: () => ({ responses: { parse } }) }
@@ -1909,7 +1909,7 @@ describe('M8-B literal provenance through compile and save', () => {
         warnings: []
       }
     }))
-    await compileAutomationScript(store, CONFIG, 'tsess_auto', wf, p, { createClient: () => ({ responses: { parse } }) })
+    await compileAutomationScript(store, CONFIG, reviewFor('tsess_auto', ['tevt_t']), wf, p, { createClient: () => ({ responses: { parse } }) })
     return store.automation.get('tsess_auto')!.script.ops
   }
   const literals = (ops: AutomationOp[]) => ops.filter((o) => o.literalText).map((o) => o.literalText)
@@ -1938,3 +1938,24 @@ describe('M8-B literal provenance through compile and save', () => {
     }
   })
 })
+
+/** A review whose aliases are the event ids themselves (compile mapping is identity). */
+function reviewFor(sessionId: string, ids: string[]): PreparedReview {
+  return {
+    version: 1,
+    sessionId,
+    revision: 1,
+    digest: '0'.repeat(64),
+    preparedAt: new Date().toISOString(),
+    provider: 'openai',
+    model: 'gpt-test',
+    purpose: 'interpretation_text',
+    promptVersion: 'test',
+    policyVersion: 'test',
+    legacyUnverified: false,
+    inputFingerprint: '0'.repeat(64),
+    body: { acts: [] },
+    evidenceMap: ids.map((id) => [id, id] as [string, string]),
+    stats: { actions: 0, elided: false, bytes: 0 }
+  }
+}

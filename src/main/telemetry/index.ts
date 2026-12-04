@@ -32,6 +32,7 @@ import { loadTelemetryConfig, type TelemetryConfig } from './config'
 import { mapToProcessingError, uploadReviewRequired, userMessageForCode } from './errors'
 import { emptyNarration, NarrationRecorder } from './narration'
 import { polishSession } from './polish'
+import { compileAutomationScript } from './automation/compile'
 import { processApprovedSession, ResultSaveError } from './processSession'
 import type { DrainResult } from './queue'
 import { createTelemetryStore, type TelemetryStore } from './store'
@@ -40,6 +41,8 @@ import {
   REVIEW_ERROR_TEXT,
   reviewPreview,
   toRecordingSummary,
+  COMPILE_GATE_TEXT,
+  compileGate,
   validateApproval,
   type PreparedReview
 } from './uploadReview'
@@ -58,6 +61,8 @@ let narrationRecorder: NarrationRecorder | null = null
 const stopOps = new Map<string, Promise<StopIpcResult>>()
 /** One owned interpretation operation per session (never parallel attempts). */
 const interpretOps = new Map<string, Promise<void>>()
+/** Sessions with a compile request in flight (one at a time). */
+const compileOps = new Set<string>()
 /** Serializes approve/cancel/prepare decisions per session. */
 const reviewLocks = new Map<string, Promise<unknown>>()
 /** In-session inputs for a local save retry when the manifest write itself failed. */
@@ -1515,10 +1520,35 @@ export function registerTelemetryIpc(): void {
         } satisfies RecordingStatus)
   })
 
-  /** Automation compile stays held; interpretation approval does not cover it. */
-  ipcMain.handle('automation:compile', async (_e, sessionId: string) => {
-    if (!sessionId) return { ok: false, error: 'sessionId required' }
-    return uploadReviewRequired(sessionId, 'compile')
+  /**
+   * M15: Build run steps. One compile request under the current approval, built only from the
+   * approved payload and the unedited interpretation it produced (compileGate decides).
+   */
+  ipcMain.handle('automation:compile', async (e, sessionId: string) => {
+    if (!store) return { ok: false, error: 'Telemetry not initialized' }
+    if (!isTrustedSender(e) || typeof sessionId !== 'string' || !sessionId) {
+      return { ok: false, error: 'Invalid request' }
+    }
+    const s = store
+    const meta = await s.getSessionMeta(sessionId).catch(() => null)
+    if (!meta || !requireSessionOwner(meta.ownerEmail).ok) return { ok: false, error: 'Unknown session' }
+    if (compileOps.has(sessionId)) {
+      return { ok: false, sessionId, errorCode: 'WORKFLOW_ALREADY_RUNNING', error: userMessageForCode('WORKFLOW_ALREADY_RUNNING') }
+    }
+    compileOps.add(sessionId)
+    try {
+      const gate = await withReviewLock(sessionId, () => compileGate(s, sessionId, config.openaiModel))
+      if (!gate.ok) return { ok: false, sessionId, errorCode: gate.code, error: COMPILE_GATE_TEXT[gate.code] }
+      const polished = await polishSession(s, sessionId)
+      const automation = await compileAutomationScript(s, config, gate.review, gate.workflow, polished)
+      return { ok: true, sessionId, opCount: automation.script.ops.length, stale: false }
+    } catch (err) {
+      const mapped = mapToProcessingError(err)
+      console.error('[telemetry] compile failed', mapped.code)
+      return { ok: false, sessionId, errorCode: mapped.code, error: userMessageForCode(mapped.code) }
+    } finally {
+      compileOps.delete(sessionId)
+    }
   })
 
   ipcMain.handle('automation:getScript', async (_e, sessionId: string) => {

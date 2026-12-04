@@ -687,36 +687,8 @@ describe('processSessionWorkflow', () => {
       }
     }))
 
-    const compileParse = vi.fn(async () => ({
-      output_parsed: {
-        ops: [
-          {
-            op: 'open_app',
-            stepOrder: 1,
-            evidenceEventIds: ['tevt_501ade3e-d8f9-4f7f-88cc-0783cbc54640'],
-            confidence: 0.9,
-            timeoutMs: 10000,
-            label: 'Open Terminal',
-            appName: 'Terminal',
-            appBundleId: null,
-            url: null,
-            urlVariableKey: null,
-            elementRole: null,
-            elementLabel: null,
-            elementPath: null,
-            chord: null,
-            variableKey: null,
-            literalText: null,
-            waitCondition: null,
-            waitValue: null,
-            prompt: null,
-            clickX: null,
-            clickY: null,
-          }
-        ],
-        warnings: []
-      }
-    }))
+    // M15: this legacy path never compiles; compile needs a current upload approval.
+    const compileParse = vi.fn()
 
     const result = await processSessionWorkflow(
       store,
@@ -731,18 +703,17 @@ describe('processSessionWorkflow', () => {
       'tsess_sparse',
       {
         skipPolishIfPresent: true,
-        deps: { createClient: () => ({ responses: { parse } }) },
-        compileDeps: { createClient: () => ({ responses: { parse: compileParse } }) }
+        deps: { createClient: () => ({ responses: { parse } }) }
       }
     )
 
     expect(result.ok).toBe(true)
     // Staged classify → extract (2 Responses calls) per attempt.
     expect(parse).toHaveBeenCalledTimes(2)
-    expect(compileParse).toHaveBeenCalledTimes(1)
+    expect(compileParse).not.toHaveBeenCalled()
     if (result.ok) {
       expect(result.workflow.sessionId).toBe('tsess_sparse')
-      expect(result.automation?.script.ops[0].op).toBe('open_app')
+      expect(result.automation).toBeNull()
     }
     const meta = await store.getSessionMeta('tsess_sparse')
     expect(meta?.captureStatus).toBe('stopped')

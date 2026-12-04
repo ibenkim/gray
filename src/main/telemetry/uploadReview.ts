@@ -1,6 +1,8 @@
 import { createHash } from 'crypto'
 import { z } from 'zod'
 import {
+  ExtractedWorkflowSchema,
+  type ExtractedWorkflow,
   type ReviewErrorCode,
   type SaveErrorCode,
   type TelemetrySessionMeta
@@ -26,6 +28,10 @@ import {
   WORKFLOW_INSTRUCTIONS_VERSION
 } from './prompt'
 import type { TelemetryStore } from './store/TelemetryStore'
+import {
+  AUTOMATION_COMPILE_INSTRUCTIONS,
+  AUTOMATION_COMPILE_INSTRUCTIONS_VERSION
+} from './automation/automationPrompt'
 import { extractWorkflowVariables } from './variables'
 
 /**
@@ -40,13 +46,13 @@ export const REVIEW_PROVIDER = 'openai' as const
  * Bump whenever what may be sent changes: a review prepared under an older policy is stale at
  * approval and must be prepared again (M8-A: secure-field values, lengths and key counts).
  */
-export const REVIEW_POLICY_VERSION = 'm8a-secure-1'
-export const PROMPT_VERSION = `c${CLASSIFY_INSTRUCTIONS_VERSION}-e${EXTRACT_INSTRUCTIONS_VERSION}-w${WORKFLOW_INSTRUCTIONS_VERSION}-${sha256(
-  [CLASSIFY_INSTRUCTIONS, EXTRACT_INSTRUCTIONS, WORKFLOW_INSTRUCTIONS].join('\0')
+export const REVIEW_POLICY_VERSION = 'm15-compile-1'
+export const PROMPT_VERSION = `c${CLASSIFY_INSTRUCTIONS_VERSION}-e${EXTRACT_INSTRUCTIONS_VERSION}-w${WORKFLOW_INSTRUCTIONS_VERSION}-a${AUTOMATION_COMPILE_INSTRUCTIONS_VERSION}-${sha256(
+  [CLASSIFY_INSTRUCTIONS, EXTRACT_INSTRUCTIONS, WORKFLOW_INSTRUCTIONS, AUTOMATION_COMPILE_INSTRUCTIONS].join('\0')
 ).slice(0, 8)}`
 
 export const REVIEW_STAGES =
-  'Classify, then extract. If the classify result is unusable, one single-pass request replaces extract. The extract request repeats this payload plus the sanitized classify result.'
+  'Classify, then extract. If the classify result is unusable, one single-pass request replaces extract. The extract request repeats this payload plus the sanitized classify result. Later, only if you choose Build run steps, one compile request sends this same payload plus the sanitized interpretation it produced. No request is retried automatically.'
 
 export const REVIEW_EXCLUSIONS = [
   'Screenshots and screen video',
@@ -54,7 +60,7 @@ export const REVIEW_EXCLUSIONS = [
   'Narration transcript (not included in this build)',
   'Raw clipboard contents',
   'The raw event archive, including secure-field values',
-  'Automation compilation (stays held; this approval does not enable it)'
+  'Your later edits to the interpreted steps (an edited workflow cannot build run steps in this build)'
 ]
 
 const DIGEST_RE = /^[a-f0-9]{64}$/
@@ -267,6 +273,88 @@ export async function validateApproval(
   if (invalidLines > 0) return { ok: false, code: 'LOCAL_FILES_INVALID' }
   if (eventFingerprint(events) !== review.inputFingerprint) return { ok: false, code: 'REVIEW_STALE' }
   return { ok: true, review }
+}
+
+/** Identity of an interpretation as stored; any local edit changes it. */
+export function workflowDigest(workflow: ExtractedWorkflow): string {
+  return sha256(canonicalJson(ExtractedWorkflowSchema.parse(workflow)))
+}
+
+/**
+ * M15 compile request: the approved payload unchanged plus the interpretation it produced,
+ * every string re-sanitized and every evidence id replaced by its approved alias. Null when the
+ * interpretation cites evidence outside the approval (it cannot be sent).
+ */
+export function compileRequestBody(
+  review: PreparedReview,
+  workflow: ExtractedWorkflow
+): { p: Record<string, unknown>; wf: unknown } | null {
+  const alias = new Map(review.evidenceMap.map(([a, id]) => [id, a]))
+  let unknown = false
+  const walk = (v: unknown, key?: string): unknown => {
+    if (typeof v === 'string') return sanitizeModelString(v, 500) ?? ''
+    if (Array.isArray(v)) {
+      if (key === 'evidenceEventIds') {
+        return v.map((id) => {
+          const a = alias.get(String(id))
+          if (!a) unknown = true
+          return a ?? ''
+        })
+      }
+      return v.map((x) => walk(x))
+    }
+    if (v && typeof v === 'object') {
+      return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, walk(x, k)]))
+    }
+    return v
+  }
+  const wf = walk(workflow)
+  return unknown ? null : { p: review.body, wf }
+}
+
+export type CompileGateCode = 'COMPILE_APPROVAL_REQUIRED' | 'COMPILE_INTERPRETATION_REQUIRED' | 'COMPILE_EDITED'
+
+export const COMPILE_GATE_TEXT: Record<CompileGateCode, string> = {
+  COMPILE_APPROVAL_REQUIRED:
+    'Building run steps needs a current upload approval. Open Review Upload and approve again. Nothing was sent.',
+  COMPILE_INTERPRETATION_REQUIRED:
+    'Building run steps needs a complete interpretation of the approved upload. Nothing was sent.',
+  COMPILE_EDITED:
+    'This workflow was edited after it was interpreted, and edits are not part of the approved upload. Nothing was sent.'
+}
+
+/**
+ * M15: compile may send only under the current approval, after that approval's interpretation
+ * completed, and only while the stored interpretation is exactly what it produced.
+ */
+export async function compileGate(
+  store: TelemetryStore,
+  sessionId: string,
+  model: string
+): Promise<{ ok: true; review: PreparedReview; workflow: ExtractedWorkflow } | { ok: false; code: CompileGateCode }> {
+  const delivery = (await store.getSessionMeta(sessionId))?.delivery
+  const approval = delivery?.review.state === 'approved' ? delivery.review.approval : undefined
+  if (!approval || approval.policyVersion !== REVIEW_POLICY_VERSION) {
+    return { ok: false, code: 'COMPILE_APPROVAL_REQUIRED' }
+  }
+  const checked = await validateApproval(store, sessionId, approval.revision, approval.digest, model)
+  if (!checked.ok) return { ok: false, code: 'COMPILE_APPROVAL_REQUIRED' }
+  const interp = delivery!.interpretation
+  const stored = await store.getWorkflow(sessionId)
+  const prov = stored?.provenance
+  if (
+    interp.state !== 'complete' ||
+    interp.digest !== approval.digest ||
+    !stored ||
+    prov?.reviewDigest !== approval.digest ||
+    prov.partial
+  ) {
+    return { ok: false, code: 'COMPILE_INTERPRETATION_REQUIRED' }
+  }
+  if (!prov.workflowDigest || prov.workflowDigest !== workflowDigest(stored.workflow)) {
+    return { ok: false, code: 'COMPILE_EDITED' }
+  }
+  return { ok: true, review: checked.review, workflow: stored.workflow }
 }
 
 /** Frozen request input reconstructed from the approved review only. */

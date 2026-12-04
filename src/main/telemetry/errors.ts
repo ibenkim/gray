@@ -43,18 +43,12 @@ export function userMessageForCode(code: ProcessingErrorCode): string {
  * Hardening hold: this route would send recording data without a reviewed approval.
  * States only what this request did — never save status or earlier transfer history.
  */
-export function uploadReviewRequired(
-  sessionId?: string,
-  kind: 'interpretation' | 'compile' = 'interpretation'
-) {
+export function uploadReviewRequired(sessionId?: string) {
   return {
     ok: false as const,
     sessionId,
     errorCode: 'UPLOAD_REVIEW_REQUIRED' as const,
-    error:
-      kind === 'compile'
-        ? 'Automation compile is held in this build because it would send recording data. Nothing was sent by this request.'
-        : 'Open Review Upload to approve sending this recording for interpretation. Nothing was sent by this request.'
+    error: 'Open Review Upload to approve sending this recording for interpretation. Nothing was sent by this request.'
   }
 }
 

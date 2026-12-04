@@ -1499,7 +1499,9 @@ export const StoredWorkflowResultSchema = z
         reviewDigest: z.string().regex(/^[a-f0-9]{64}$/),
         attemptId: z.string().max(80),
         partial: z.boolean(),
-        receipts: z.array(StageReceiptSchema).max(6)
+        receipts: z.array(StageReceiptSchema).max(6),
+        /** M15: the interpretation exactly as produced; a local edit no longer matches. */
+        workflowDigest: z.string().regex(/^[a-f0-9]{64}$/).optional()
       })
       .strict()
       .optional()

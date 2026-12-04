@@ -1609,6 +1609,17 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
       })
       return
     }
+    if (notice.action === 'buildRunSteps') {
+      setRecordingNotice({ tone: 'info', title: 'Building run steps…', body: 'Sending the approved upload once.', sessionId: null, action: null })
+      void window.grayBridge?.automationCompile?.(sessionId).then((r) => {
+        setRecordingNotice(
+          r?.ok
+            ? { tone: 'success', title: 'Run steps built', body: 'Press Run to check them and approve one run.', sessionId: null, action: null }
+            : { tone: 'error', title: 'Run steps not built', body: r?.error ?? 'Nothing was sent.', sessionId: null, action: null }
+        )
+      })
+      return
+    }
     // Review Upload / Library both open the saved recording in the workspace.
     setRecordingNotice(null)
     void window.grayBridge?.openWorkspace?.({ sessionId })
@@ -1658,12 +1669,15 @@ export function WorkflowProvider({ children }: { children: ReactNode }) {
       })
       .then((result) => {
         if (!result?.ok) {
+          // No prepared steps yet: offer the one approved compile request.
+          const canBuild = !!result?.reasons?.some((r) => r === 'script_missing' || r === 'script_stale')
           setRecordingNotice({
             tone: 'info',
             title: 'Can’t run this workflow yet',
             body: result?.error ?? 'Could not start this workflow. Nothing was run.',
-            sessionId: null,
-            action: null
+            sessionId: canBuild ? wf.sessionId! : null,
+            action: canBuild ? 'buildRunSteps' : null,
+            actionLabel: canBuild ? 'Build run steps' : undefined
           })
           setState('idle')
           return

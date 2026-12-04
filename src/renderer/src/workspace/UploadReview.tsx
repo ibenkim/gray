@@ -7,7 +7,7 @@ export type RecordingNotice = {
   title: string
   body: string
   sessionId: string | null
-  action: 'review' | 'retrySave' | 'library' | null
+  action: 'review' | 'retrySave' | 'library' | 'buildRunSteps' | null
   actionLabel?: string
 }
 

@@ -333,6 +333,7 @@ declare global {
         sessionId?: string
         error?: string
         errorCode?: string
+        reasons?: string[]
       }>
       automationRunPause: () => Promise<{ ok: boolean; error?: string }>
       automationRunResume: () => Promise<{ ok: boolean; error?: string }>

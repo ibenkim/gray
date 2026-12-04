@@ -98,18 +98,12 @@ vi.mock('./runner', () => ({
   }
 }))
 
-vi.mock('../telemetry/automation/compileSession', async (importOriginal) => {
-  const mod = await importOriginal<typeof import('../telemetry/automation/compileSession')>()
-  return { ...mod, compileSessionAutomation: vi.fn(mod.compileSessionAutomation) }
-})
-
 vi.mock('../telemetry/automation/compile', async (importOriginal) => {
   const mod = await importOriginal<typeof import('../telemetry/automation/compile')>()
   return { ...mod, compileAutomationScript: vi.fn(mod.compileAutomationScript) }
 })
 
 const { registerAutomationIpc, stopAutomationRun } = await import('./index')
-const { compileSessionAutomation } = await import('../telemetry/automation/compileSession')
 const { compileAutomationScript } = await import('../telemetry/automation/compile')
 
 const SID = 'tsess_m1_run_synthetic'
@@ -155,13 +149,12 @@ const syntheticWorkflow = {
 
 function remoteCalls() {
   return {
-    compileSessionAutomation: vi.mocked(compileSessionAutomation).mock.calls.length,
     compileAutomationScript: vi.mocked(compileAutomationScript).mock.calls.length,
     responsesTransport: h.parse.mock.calls.length
   }
 }
 
-const ZERO = { compileSessionAutomation: 0, compileAutomationScript: 0, responsesTransport: 0 }
+const ZERO = { compileAutomationScript: 0, responsesTransport: 0 }
 
 async function runStart(payload: Record<string, unknown>): Promise<any> {
   return h.handlers.get('automation:runStart')!({}, { sessionId: SID, ...payload })

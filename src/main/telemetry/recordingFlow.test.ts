@@ -890,12 +890,13 @@ describe('held routes stay held', () => {
   it('legacy Retry and Compile by id alone send nothing and claim no history', async () => {
     await boot()
     const retry = await invoke('telemetry:processWorkflow', 'tsess_any')
+    expect(retry.errorCode).toBe('UPLOAD_REVIEW_REQUIRED')
+    expect(retry.error).toMatch(/Nothing was sent by this request/)
+    expect(retry.error).not.toMatch(/Saved|saved on this Mac/)
+    // Compile by id alone (M15) needs a known, owned session with a current approval.
     const compile = await invoke('automation:compile', 'tsess_any')
-    for (const r of [retry, compile]) {
-      expect(r.errorCode).toBe('UPLOAD_REVIEW_REQUIRED')
-      expect(r.error).toMatch(/Nothing was sent by this request/)
-      expect(r.error).not.toMatch(/Saved|saved on this Mac/)
-    }
+    expect(compile).toMatchObject({ ok: false })
+    expect(compile.error).not.toMatch(/Saved|saved on this Mac/)
     expect(h.ctor).toHaveLength(0)
   })
 })
