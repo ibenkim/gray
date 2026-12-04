@@ -312,7 +312,12 @@ export function compileRequestBody(
   return unknown ? null : { p: review.body, wf }
 }
 
-export type CompileGateCode = 'COMPILE_APPROVAL_REQUIRED' | 'COMPILE_INTERPRETATION_REQUIRED' | 'COMPILE_EDITED'
+export type CompileGateCode =
+  | 'COMPILE_APPROVAL_REQUIRED'
+  | 'COMPILE_INTERPRETATION_REQUIRED'
+  | 'COMPILE_EDITED'
+  | 'COMPILE_NOT_AUTHORIZED'
+  | 'COMPILE_SUPERSEDED'
 
 export const COMPILE_GATE_TEXT: Record<CompileGateCode, string> = {
   COMPILE_APPROVAL_REQUIRED:
@@ -320,7 +325,10 @@ export const COMPILE_GATE_TEXT: Record<CompileGateCode, string> = {
   COMPILE_INTERPRETATION_REQUIRED:
     'Building run steps needs a complete interpretation of the approved upload. Nothing was sent.',
   COMPILE_EDITED:
-    'This workflow was edited after it was interpreted, and edits are not part of the approved upload. Nothing was sent.'
+    'This workflow was edited after it was interpreted, and edits are not part of the approved upload. Nothing was sent.',
+  COMPILE_NOT_AUTHORIZED: 'This recording belongs to a different or signed-out account. Nothing was sent.',
+  COMPILE_SUPERSEDED:
+    'This workflow or its approval changed while run steps were being built. A request was sent, but its result was not saved.'
 }
 
 /**

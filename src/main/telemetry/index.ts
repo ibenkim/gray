@@ -32,7 +32,7 @@ import { loadTelemetryConfig, type TelemetryConfig } from './config'
 import { mapToProcessingError, uploadReviewRequired, userMessageForCode } from './errors'
 import { emptyNarration, NarrationRecorder } from './narration'
 import { polishSession } from './polish'
-import { compileAutomationScript } from './automation/compile'
+import { compileAutomationScript, CompileRefusedError } from './automation/compile'
 import { processApprovedSession, ResultSaveError } from './processSession'
 import type { DrainResult } from './queue'
 import { createTelemetryStore, type TelemetryStore } from './store'
@@ -43,6 +43,8 @@ import {
   toRecordingSummary,
   COMPILE_GATE_TEXT,
   compileGate,
+  workflowDigest,
+  type CompileGateCode,
   validateApproval,
   type PreparedReview
 } from './uploadReview'
@@ -1536,13 +1538,29 @@ export function registerTelemetryIpc(): void {
       return { ok: false, sessionId, errorCode: 'WORKFLOW_ALREADY_RUNNING', error: userMessageForCode('WORKFLOW_ALREADY_RUNNING') }
     }
     compileOps.add(sessionId)
+    const refuse = (code: CompileGateCode) => ({ ok: false, sessionId, errorCode: code, error: COMPILE_GATE_TEXT[code] })
     try {
-      const gate = await withReviewLock(sessionId, () => compileGate(s, sessionId, config.openaiModel))
-      if (!gate.ok) return { ok: false, sessionId, errorCode: gate.code, error: COMPILE_GATE_TEXT[gate.code] }
-      const polished = await polishSession(s, sessionId)
-      const automation = await compileAutomationScript(s, config, gate.review, gate.workflow, polished)
-      return { ok: true, sessionId, opCount: automation.script.ops.length, stale: false }
+      // Held for the whole build: approve, cancel, prepare and edits (markStale) wait for it, so
+      // a result is saved only for the revision and workflow it was built from.
+      return await withReviewLock(sessionId, async () => {
+        const gate = await compileGate(s, sessionId, config.openaiModel)
+        if (!gate.ok) return refuse(gate.code)
+        const builtFrom = workflowDigest(gate.workflow)
+        // Owner, approval and workflow are asked again right before sending and before saving.
+        const authorize = async () => {
+          const now = await s.getSessionMeta(sessionId).catch(() => null)
+          if (!now || !requireSessionOwner(now.ownerEmail).ok) return false
+          const again = await compileGate(s, sessionId, config.openaiModel)
+          return again.ok && again.review.digest === gate.review.digest && workflowDigest(again.workflow) === builtFrom
+        }
+        const polished = await polishSession(s, sessionId)
+        const automation = await compileAutomationScript(s, config, gate.review, gate.workflow, polished, { authorize })
+        return { ok: true, sessionId, opCount: automation.script.ops.length, stale: false }
+      })
     } catch (err) {
+      if (err instanceof CompileRefusedError) {
+        return refuse(err.stage === 'send' ? 'COMPILE_NOT_AUTHORIZED' : 'COMPILE_SUPERSEDED')
+      }
       const mapped = mapToProcessingError(err)
       console.error('[telemetry] compile failed', mapped.code)
       return { ok: false, sessionId, errorCode: mapped.code, error: userMessageForCode(mapped.code) }
@@ -1575,21 +1593,26 @@ export function registerTelemetryIpc(): void {
     ) => {
       if (!store) return { ok: false, error: 'Telemetry not initialized' }
       if (!sessionId) return { ok: false, error: 'sessionId required' }
-      // Persist edited step titles immediately so the next compile cannot
-      // still see the pre-edit ExtractedWorkflow.
-      if (editorSteps?.length) {
-        const { syncEditorStepsToStoredWorkflow } = await import(
-          './automation/syncEditorSteps'
-        )
-        await syncEditorStepsToStoredWorkflow(store, sessionId, editorSteps)
-      }
-      // An edit voids the reviewed revision: a run of this workflow stops.
-      if (stale) (await import('../automation')).stopAutomationRun(sessionId)
-      if (!store.markAutomationStale) return { ok: false, error: 'Automation store unavailable' }
-      const updated = await store.markAutomationStale(sessionId, stale)
-      return updated
-        ? { ok: true, stale: updated.stale ?? false }
-        : { ok: false, error: 'Script not found' }
+      const s = store
+      // Serialized with compile: an edit lands before a build reads the workflow or after its
+      // result is saved (and then marks it stale), never in between.
+      return withReviewLock(sessionId, async () => {
+        // Persist edited step titles immediately so the next compile cannot
+        // still see the pre-edit ExtractedWorkflow.
+        if (editorSteps?.length) {
+          const { syncEditorStepsToStoredWorkflow } = await import(
+            './automation/syncEditorSteps'
+          )
+          await syncEditorStepsToStoredWorkflow(s, sessionId, editorSteps)
+        }
+        // An edit voids the reviewed revision: a run of this workflow stops.
+        if (stale) (await import('../automation')).stopAutomationRun(sessionId)
+        if (!s.markAutomationStale) return { ok: false, error: 'Automation store unavailable' }
+        const updated = await s.markAutomationStale(sessionId, stale)
+        return updated
+          ? { ok: true, stale: updated.stale ?? false }
+          : { ok: false, error: 'Script not found' }
+      })
     }
   )
 

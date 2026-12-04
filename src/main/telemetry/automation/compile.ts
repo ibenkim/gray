@@ -32,6 +32,18 @@ import { isActionableAxTarget } from '../axTarget'
 
 export type CompileAutomationDeps = {
   createClient?: (apiKey: string) => OpenAIResponsesClient
+  /**
+   * Main's current authority, asked again immediately before the request is sent and before the
+   * result is saved; false at either point stops there (nothing sent, or nothing saved).
+   */
+  authorize?: (stage: 'send' | 'save') => Promise<boolean>
+}
+
+/** Authority was gone at `stage`: before send nothing left this Mac; before save nothing was kept. */
+export class CompileRefusedError extends Error {
+  constructor(readonly stage: 'send' | 'save') {
+    super(`compile_refused_${stage}`)
+  }
 }
 
 function defaultClient(apiKey: string): OpenAIResponsesClient {
@@ -2118,6 +2130,7 @@ export async function compileAutomationScript(
   }
   const request = compileRequestBody(review, workflow)
   if (!request) throw new TelemetryProcessingError('OPENAI_UNKNOWN_EVIDENCE')
+  if (deps.authorize && !(await deps.authorize('send'))) throw new CompileRefusedError('send')
 
   const client = (deps.createClient ?? defaultClient)(config.openaiApiKey)
   let response: {
@@ -2158,5 +2171,7 @@ export async function compileAutomationScript(
   }
 
   const grounded = validateAndGroundScript({ ...validated.data, ops }, workflow, polished)
+  // A result for a workflow that changed (or lost its approval) meanwhile is never published.
+  if (deps.authorize && !(await deps.authorize('save'))) throw new CompileRefusedError('save')
   return store.saveAutomationScript(review.sessionId, grounded, review.model, { stale: false, usage })
 }

@@ -31,6 +31,9 @@ const h = vi.hoisted(() => ({
   key: 'sk-test-synthetic-not-a-real-key-0000000000' as string | null,
   model: 'test-model',
   session: null as null | { email: string },
+  /** Holds polish (after the compile gate) until released. */
+  polishGate: null as null | Promise<void>,
+  polishEntered: null as null | (() => void),
   interaction: null as null | { emit: (p: unknown) => void },
   buffered: null as null | Record<string, unknown>,
   shotGate: null as null | Promise<void>,
@@ -206,6 +209,10 @@ vi.mock('./polish', async (importOriginal) => {
   return {
     ...mod,
     polishSession: async (...args: Parameters<typeof mod.polishSession>) => {
+      if (h.polishGate) {
+        h.polishEntered?.()
+        await h.polishGate
+      }
       if (h.polishFails) throw new Error('synthetic polish failure')
       return mod.polishSession(...args)
     }
@@ -307,6 +314,8 @@ beforeEach(() => {
   h.shotRedaction = 'masked'
   h.discardFails = false
   h.stopThrows = false
+  h.polishGate = null
+  h.polishEntered = null
   h.polishFails = false
   h.buffered = null
 })
@@ -898,5 +907,122 @@ describe('held routes stay held', () => {
     expect(compile).toMatchObject({ ok: false })
     expect(compile.error).not.toMatch(/Saved|saved on this Mac/)
     expect(h.ctor).toHaveLength(0)
+  })
+})
+
+/**
+ * M15 R1/R2 (dev-review reproductions): authority is asked again right before the compile
+ * request and before its result is saved, and edits/review changes are serialized with a build.
+ */
+describe('M15 compile authority through dispatch and publication', () => {
+  const NULLS = {
+    confidence: 0.9, timeoutMs: 10000, label: 'Open FixtureApp', appName: 'FixtureApp', appBundleId: null, url: null,
+    urlVariableKey: null, elementRole: null, elementLabel: null, elementPath: null, chord: null, variableKey: null,
+    literalText: null, waitCondition: null, waitValue: null, prompt: null, clickX: null, clickY: null
+  }
+  const compileOutput = () => ({
+    output_parsed: { ops: [{ ...NULLS, op: 'open_app', stepOrder: 1, evidenceEventIds: ['e0'] }], warnings: [] },
+    id: 'resp_compile'
+  })
+
+  async function interpreted() {
+    h.session = { email: 'owner@example.test' }
+    const app = await boot()
+    const store = app.getTelemetryStore()!
+    const sid = await recordSynthetic()
+    expect((await invoke('telemetry:sessionStop', { sessionId: sid })).recording.saveState).toBe('complete')
+    const p = await invoke('telemetry:prepareReview', sid)
+    h.respond.push(
+      async () => ({ output_parsed: classifyOutput(), id: 'c' }),
+      async () => ({ output_parsed: classifyOutput(), id: 'x' })
+    )
+    expect((await invoke('telemetry:approveInterpretation', { sessionId: sid, revision: p.preview.revision, digest: p.preview.digest })).ok).toBe(true)
+    await vi.waitFor(async () =>
+      expect((await invoke('telemetry:getRecording', sid)).recording.interpretationState).toBe('complete')
+    )
+    h.bodies.length = 0
+    h.ctor.length = 0
+    return { store, sid, preview: p.preview }
+  }
+
+  /** Starts a compile and holds it inside polish (after the gate, before any request). */
+  async function compileHeldAtPolish(sid: string) {
+    const release = deferred()
+    const entered = deferred()
+    h.polishGate = release.promise
+    h.polishEntered = () => entered.resolve()
+    h.respond.push(async () => compileOutput())
+    const run = invoke('automation:compile', sid)
+    await entered.promise
+    h.polishGate = null
+    h.polishEntered = null
+    return { run, release: () => release.resolve() }
+  }
+
+  it('control: one request with the approved payload, saved as current', async () => {
+    const { store, sid, preview } = await interpreted()
+    h.respond.push(async () => compileOutput())
+    expect(await invoke('automation:compile', sid)).toMatchObject({ ok: true })
+    expect(h.bodies).toHaveLength(1)
+    expect(JSON.parse(h.bodies[0].input[1].content).p).toEqual(JSON.parse(preview.payloadText))
+    expect((await store.getAutomationScript(sid))?.stale).toBe(false)
+  })
+
+  it('R1: sign-out after the gate sends nothing', async () => {
+    const { store, sid } = await interpreted()
+    const held = await compileHeldAtPolish(sid)
+    h.session = null
+    held.release()
+    expect(await held.run).toMatchObject({ ok: false, errorCode: 'COMPILE_NOT_AUTHORIZED' })
+    expect(h.bodies).toHaveLength(0)
+    expect(h.ctor).toHaveLength(0)
+    expect(await store.getAutomationScript(sid)).toBeNull()
+  })
+
+  it('R1: new evidence and a new review revision during the build send nothing; the review waits its turn', async () => {
+    const { store, sid } = await interpreted()
+    const held = await compileHeldAtPolish(sid)
+    const events = await store.readSessionEvents(sid)
+    const last = events[events.length - 1]
+    await store.appendEvents(sid, [
+      { ...last, eventId: 'tevt_new_evidence', sequence: last.sequence + 1, elapsedMs: last.elapsedMs + 1, type: 'click', data: { appName: 'FixtureApp', elementLabel: 'New evidence', elementRole: 'AXButton' } }
+    ])
+    const prepared = invoke('telemetry:prepareReview', sid)
+    held.release()
+    expect(await held.run).toMatchObject({ ok: false, errorCode: 'COMPILE_NOT_AUTHORIZED' })
+    expect((await prepared).ok).toBe(true)
+    expect((await invoke('telemetry:cancelReview', sid)).recording.reviewState).toBe('cancelled')
+    expect(h.bodies).toHaveLength(0)
+    expect(await store.getAutomationScript(sid)).toBeNull()
+  })
+
+  it('R2: an edit sent during the request lands after the save and marks the result stale', async () => {
+    const { store, sid } = await interpreted()
+    const response = deferred<unknown>()
+    h.respond.push(() => response.promise)
+    const run = invoke('automation:compile', sid)
+    await vi.waitFor(() => expect(h.bodies).toHaveLength(1))
+    const edit = invoke('automation:markStale', sid, true, [{ index: 0, title: 'Edited during compile' }])
+    // Give the edit every chance to run first; it must wait for the build instead.
+    await new Promise((r) => setTimeout(r, 50))
+    response.resolve(compileOutput())
+    await run
+    expect(await edit).toMatchObject({ ok: true, stale: true })
+    expect((await store.getAutomationScript(sid))?.stale).toBe(true)
+    // The edited workflow cannot build again without new approval.
+    expect(await invoke('automation:compile', sid)).toMatchObject({ ok: false, errorCode: 'COMPILE_EDITED' })
+    expect(h.bodies).toHaveLength(1)
+  })
+
+  it('R2: sign-out while the request is in flight keeps nothing', async () => {
+    const { store, sid } = await interpreted()
+    const response = deferred<unknown>()
+    h.respond.push(() => response.promise)
+    const run = invoke('automation:compile', sid)
+    await vi.waitFor(() => expect(h.bodies).toHaveLength(1))
+    h.session = null
+    response.resolve(compileOutput())
+    expect(await run).toMatchObject({ ok: false, errorCode: 'COMPILE_SUPERSEDED' })
+    expect(await store.getAutomationScript(sid)).toBeNull()
   })
 })
