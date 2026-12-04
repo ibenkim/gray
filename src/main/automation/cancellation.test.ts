@@ -28,7 +28,24 @@ class SlowActuator implements Actuator {
     for (const r of this.held.splice(0)) r()
   }
 
-  async start(): Promise<void> {}
+  /** A startup that never finishes (until released). */
+  startHangs = false
+  async start(): Promise<void> {
+    if (this.startHangs) await new Promise<void>((resolve) => this.held.push(resolve))
+  }
+  windowBounds(): Promise<ActuatorResult> {
+    this.calls.push('bounds')
+    if (this.hang.has('bounds')) {
+      return new Promise((resolve) => this.held.push(() => resolve({ ok: true, bounds: { x: 0, y: 0, width: 800, height: 600 } })))
+    }
+    return Promise.resolve({ ok: true, bounds: { x: 0, y: 0, width: 800, height: 600 } })
+  }
+  clickAt(): Promise<ActuatorResult> {
+    return this.reply('click')
+  }
+  arrival(): Promise<ActuatorResult> {
+    return this.reply('arrival')
+  }
   stop(): void {}
   cancel(): void {
     this.cancelled += 1
@@ -234,5 +251,81 @@ describe('M14 Create and Take Over', () => {
     expect(events.find((e) => e.type === 'stepDone')).toMatchObject({ takenOver: true })
     // Gray verified nothing, so the run does not report done.
     expect(outcome(events)).toBe('incomplete')
+  })
+})
+
+describe('M14 review: no continuation after Stop, no unbounded read', () => {
+  const click = op({ op: 'click_at', clickX: 10, clickY: 10, clickWindowX: 5, clickWindowY: 5, windowWidth: 800, windowHeight: 600, windowTitle: 'Doc' } as Partial<Op> & { op: Op['op'] })
+
+  it('R1: a bounds reply that arrives after Stop never becomes a click', async () => {
+    const a = new SlowActuator()
+    a.hang.add('bounds')
+    const { r, events } = runner(a, [click])
+    const done = r.start()
+    await tick(200)
+    expect(a.calls).toEqual(['activate', 'bounds'])
+    r.control({ kind: 'stop' })
+    await done
+    expect(outcome(events)).toBe('stopped')
+    a.release()
+    await tick(50)
+    expect(a.calls).toEqual(['activate', 'bounds'])
+  })
+
+  it('R2: Stop during a pending arrival read ends the run at once', async () => {
+    const a = new SlowActuator()
+    a.hang.add('arrival')
+    const url = 'https://x.test/a'
+    const events: RunEvent[] = []
+    const r = new AutomationRunner({
+      runId: 'run_m14_arrival',
+      sessionId: 'tsess_1',
+      script: { ops: [op({ op: 'open_url', url, timeoutMs: 10_000 })], warnings: [] },
+      actuator: a,
+      arrivals: [{ url, anchorText: 'Plan', anchorRole: null }],
+      onEvent: (e) => events.push(e)
+    })
+    const done = r.start()
+    await tick(50)
+    expect(a.calls).toContain('arrival')
+    const t0 = Date.now()
+    r.control({ kind: 'stop' })
+    await done
+    expect(Date.now() - t0).toBeLessThan(100)
+    expect(outcome(events)).toBe('stopped')
+  })
+
+  it('R2: a hung arrival read is bounded by the step deadline', async () => {
+    const a = new SlowActuator()
+    a.hang.add('arrival')
+    const url = 'https://x.test/a'
+    const events: RunEvent[] = []
+    const r: AutomationRunner = new AutomationRunner({
+      runId: 'run_m14_deadline',
+      sessionId: 'tsess_1',
+      script: { ops: [op({ op: 'open_url', url, timeoutMs: 200 })], warnings: [] },
+      actuator: a,
+      arrivals: [{ url, anchorText: 'Plan', anchorRole: null }],
+      onEvent: (e) => {
+        events.push(e)
+        if (e.type === 'stepFailed') r.control({ kind: 'stop' })
+      }
+    })
+    const t0 = Date.now()
+    await r.start()
+    expect(Date.now() - t0).toBeLessThan(1000)
+    expect(failed(events)[0]).toMatchObject({ code: 'precondition_unmet' })
+  })
+
+  it('Stop during actuator startup ends the run without waiting for it', async () => {
+    const a = new SlowActuator()
+    a.startHangs = true
+    const { r, events } = runner(a, [next])
+    const done = r.start()
+    await tick(20)
+    r.control({ kind: 'stop' })
+    await done
+    expect(outcome(events)).toBe('stopped')
+    expect(a.calls).toEqual([])
   })
 })

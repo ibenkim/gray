@@ -136,13 +136,36 @@ export class AutomationRunner {
       if (m.intent) this.intentByOrder.set(m.order, m.intent)
       if (m.summary) this.summaryByOrder.set(m.order, m.summary)
     }
-    if (opts.actuator) {
-      this.actuator = opts.actuator
-      this.ownsActuator = false
-    } else {
-      this.actuator = new JxaActuator()
-      this.ownsActuator = true
-    }
+    this.ownsActuator = !opts.actuator
+    this.actuator = this.guard(opts.actuator ?? new JxaActuator())
+  }
+
+  /**
+   * M14: every actuator call checks Stop first and is abandoned the moment Stop arrives, so a
+   * continuation waiting on a reply (bounds, a fallback, a verification read) can never act
+   * after the run reports stopped. Lifecycle calls pass through.
+   */
+  private guard(raw: Actuator): Actuator {
+    const cancelled = (): ActuatorResult => ({ ok: false, error: 'cancelled' })
+    const lifecycle = new Set<PropertyKey>(['start', 'stop', 'cancel'])
+    return new Proxy(raw, {
+      get: (target, prop) => {
+        const value = Reflect.get(target, prop) as unknown
+        if (typeof value !== 'function') return value
+        if (lifecycle.has(prop)) return value.bind(target)
+        return (...args: unknown[]) => {
+          const sync = prop === 'setClipboard'
+          if (this.stopped) return sync ? cancelled() : Promise.resolve(cancelled())
+          const out = value.apply(target, args) as unknown
+          return out instanceof Promise ? Promise.race([out, this.stopSignal.then(cancelled)]) : out
+        }
+      }
+    })
+  }
+
+  /** A verification read bounded by the step deadline (and by Stop, through the guard). */
+  private read(fn: () => Promise<ActuatorResult>, deadline: number): Promise<ActuatorResult> {
+    return this.runWithTimeout(fn, Math.max(1, deadline - Date.now())).catch(() => ({ ok: false, error: 'timeout' }))
   }
 
   async start(): Promise<void> {
@@ -156,7 +179,8 @@ export class AutomationRunner {
       this.signalStop = resolve
     })
     try {
-      await this.actuator.start()
+      // Stop during startup ends the run without waiting for the actuator.
+      await Promise.race([this.actuator.start(), this.stopSignal])
     } catch (err) {
       const msg =
         err instanceof Error && err.message === 'AUTOMATION_ACCESSIBILITY_DENIED'
@@ -446,11 +470,11 @@ export class AutomationRunner {
     let last: 'unreadable' | 'auth' | 'mismatch' | 'no_anchor' = 'unreadable'
     do {
       if (this.stopped) return VERIFIED
-      const r = await this.actuator.arrival({
-        appName: op.appName ?? null,
-        anchorText: want.anchorText,
-        anchorRole: want.anchorRole
-      })
+      const arrival = this.actuator.arrival
+      const r = await this.read(
+        () => arrival({ appName: op.appName ?? null, anchorText: want.anchorText, anchorRole: want.anchorRole }),
+        deadline
+      )
       if (r.ok) {
         const verdict = arrivalVerdict(want.url, r.url)
         if (verdict === 'match' && r.anchorFound) return VERIFIED
@@ -478,7 +502,8 @@ export class AutomationRunner {
     const deadline = Date.now() + (op.timeoutMs || 15_000)
     do {
       if (this.stopped) return VERIFIED
-      const r = await this.actuator.query({ waitCondition: 'app_frontmost', waitValue: op.appName })
+      const appName = op.appName
+      const r = await this.read(() => this.actuator.query({ waitCondition: 'app_frontmost', waitValue: appName }), deadline)
       if (r.ok) return VERIFIED
       await this.wait(VERIFY_POLL_MS)
     } while (Date.now() < deadline)
@@ -488,15 +513,20 @@ export class AutomationRunner {
   /** The targeted field shows exactly what was typed (normalized); values are never reported. */
   private async verifyReadback(op: AutomationOp): Promise<Effect> {
     const expected = this.typedText(op)
-    const rb = this.actuator.readField
-      ? await this.actuator.readField({
-          waitCondition: 'element_exists',
-          waitValue: null,
-          appName: op.appName,
-          appBundleId: op.appBundleId,
-          elementRole: op.elementRole,
-          elementLabel: op.elementLabel
-        })
+    const readField = this.actuator.readField
+    const rb = readField
+      ? await this.read(
+          () =>
+            readField({
+              waitCondition: 'element_exists',
+              waitValue: null,
+              appName: op.appName,
+              appBundleId: op.appBundleId,
+              elementRole: op.elementRole,
+              elementLabel: op.elementLabel
+            }),
+          Date.now() + (op.timeoutMs || 15_000)
+        )
       : { ok: false, error: 'readback_unsupported' }
     if (!rb.ok) {
       if (rb.error === 'secure_field') {
