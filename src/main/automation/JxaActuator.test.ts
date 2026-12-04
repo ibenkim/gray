@@ -188,7 +188,7 @@ describe('JXA actuator host handler (M9 R3/R4)', () => {
 type AxEl = { role: string; title?: string; value?: string; subrole?: string; visible?: boolean; enabled?: boolean; children?: AxEl[] }
 /** AXValue reads of secure fields across the host handler (must stay 0). */
 const secure = { reads: 0 }
-function axHost(opts: { app: string; front?: boolean; window: string; tree: AxEl[]; tabUrl?: string }) {
+function axHost(opts: { app: string; front?: boolean; window: string; tree: AxEl[]; tabUrl?: string; windowState?: Partial<AxEl> }) {
   const node = (el: AxEl): unknown => ({
     attributes: {
       byName: (n: string) => {
@@ -201,7 +201,7 @@ function axHost(opts: { app: string; front?: boolean; window: string; tree: AxEl
       }
     }
   })
-  const win = { name: () => opts.window, ...(node({ role: 'AXWindow', children: opts.tree }) as object) }
+  const win = { name: () => opts.window, ...(node({ role: 'AXWindow', children: opts.tree, ...opts.windowState }) as object) }
   const proc = { name: () => opts.app, bundleIdentifier: () => '', frontmost: opts.front ?? true, windows: () => [win] }
   const se = { applicationProcesses: Object.assign(() => [proc], { whose: () => (opts.front === false ? [] : [proc]) }) }
   const $: any = new Proxy({}, { get: () => () => ({}) })
@@ -281,6 +281,13 @@ describe('JXA actuator readback and arrival (M13)', () => {
       arrive(axHost({ app: 'Google Chrome', window: 'Browser', tabUrl: 'https://x.test/a', tree: [{ role: 'AXGroup', visible: false, children: [{ role: 'AXHeading', title: 'Quarterly plan' }] }] }), 'Quarterly plan')
     ).toMatchObject({ anchorFound: false })
     expect(shown({ visible: true, enabled: true })).toMatchObject({ anchorFound: true })
+  })
+
+  it('a hidden window whose title matches is not arrival (re-review R2)', () => {
+    const titled = (windowState?: Partial<AxEl>) =>
+      arrive(axHost({ app: 'Google Chrome', window: 'Quarterly plan', tabUrl: 'https://x.test/a', tree: [], windowState }), 'Quarterly plan')
+    expect(titled({ visible: false })).toMatchObject({ anchorFound: false })
+    expect(titled()).toMatchObject({ anchorFound: true })
   })
 
   it('a browser that exposes no tab URL is unreadable, not arrived', () => {

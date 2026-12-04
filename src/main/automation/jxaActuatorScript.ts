@@ -357,6 +357,8 @@ function findExact(root, role, label, maxDepth) {
 function anchorShown(win, role, text) {
   var want = String(text || '').trim().toLowerCase();
   if (want.length < 2) return false;
+  /* A hidden or minimized window shows nothing, its title included. */
+  if (attr(win, 'AXHidden') === 'true' || attr(win, 'AXVisible') === 'false' || attr(win, 'AXMinimized') === 'true') return false;
   try { if (String(win.name() || '').toLowerCase().indexOf(want) !== -1) return true; } catch (eT) {}
   var seen = 0;
   var queue = [{ el: win, depth: 0 }];
