@@ -872,11 +872,21 @@ describe('M11-A branch evidence and execution readiness', () => {
         : a
     )
   }
+  // Review case: a document title declares `file`, which says nothing about the Customer cell.
+  const declaredFileVar: PolishedSession = {
+    ...polished,
+    actions: polished.actions.map((a) =>
+      a.order === 2
+        ? { ...a, appName: 'Numbers', documentTitle: 'Synthetic bookkeeping sheet', listContext: { rowIndex: 3, columnHeader: 'Customer' } }
+        : a
+    )
+  }
   it.each([
     ['a location without any predicate', null, null, listed({ rowIndex: 3, columnHeader: 'Amount' })],
     ['an invented column and value', 'Customer', 'Synthetic customer', listed({ rowIndex: 3, columnHeader: 'Amount' })],
     ['the recorded column with an invented value', 'Customer', 'Other customer', typedInRow],
-    ['another column with the typed value', 'Amount', 'Synthetic customer', typedInRow]
+    ['another column with the typed value', 'Amount', 'Synthetic customer', typedInRow],
+    ['a declared variable not linked to the cell', 'Customer', '{{file}}', declaredFileVar]
   ])('match_row with %s is dropped and not executable', async (_n, column, value, session) => {
     const w = await run(output({ steps: [matchStep(column, value)] }), session)
     expect(w.steps[0].position).toBeNull()

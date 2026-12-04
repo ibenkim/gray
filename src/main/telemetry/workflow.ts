@@ -604,9 +604,9 @@ function finalizeParsedWorkflow(
   // M11: a row strategy needs evidence in the step's own acts that shows that strategy.
   // first_empty_row: the row, the row count and every row above it filled (and it is in the list).
   // match_row: the predicate itself — the matched column is the recorded column, and the value is
-  // a declared variable or text the person typed in that act. A recorded location alone shows neither.
+  // the text the person typed in that act. A recorded location alone, or a variable with no recorded
+  // link to that cell, shows neither (it stays a question).
   const norm = (v: unknown) => (typeof v === 'string' ? v.trim().toLowerCase() : '')
-  const varKeys = new Set((prepared.body.vars ?? []).map((v) => v.k))
   const shows = (position: Record<string, unknown>, act: CompactModelAction | undefined): boolean => {
     const lc = act?.lc
     if (!lc) return false
@@ -616,8 +616,7 @@ function finalizeParsedWorkflow(
     if (position.strategy !== 'match_row' || lc.row == null || !lc.col) return false
     if (norm(position.column) !== norm(lc.col)) return false
     const value = norm(position.matchValue)
-    const variable = /^\{\{\s*([\w.-]+)\s*\}\}$/.exec(String(position.matchValue ?? '').trim())
-    return !!value && ((!!variable && varKeys.has(variable[1])) || (!!act.tx && norm(act.tx) === value))
+    return !!value && !!act.tx && norm(act.tx) === value
   }
   const actById = new Map<string, CompactModelAction>()
   for (const r of prepared.body.acts) for (const id of r.ids) actById.set(id, r)
